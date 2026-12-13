@@ -65,17 +65,31 @@ pub enum Language {
     /// Brazilian Portuguese.
     #[serde(rename = "pt-BR", alias = "pt", alias = "pt_BR")]
     PortugueseBrazil,
+    /// Simplified Chinese.
+    #[serde(
+        rename = "zh-CN",
+        alias = "zh",
+        alias = "zh_CN",
+        alias = "zh-Hans",
+        alias = "zh-Hans-CN"
+    )]
+    ChineseSimplified,
 }
 
 impl Language {
     /// All compiled interface languages. Keep router-owned catalogs in sync with this list.
-    pub const ALL: &[Self] = &[Self::English, Self::PortugueseBrazil];
+    pub const ALL: &[Self] = &[
+        Self::English,
+        Self::PortugueseBrazil,
+        Self::ChineseSimplified,
+    ];
 
     /// Canonical HTML/HTTP language tag.
     pub const fn tag(self) -> &'static str {
         match self {
             Self::English => "en",
             Self::PortugueseBrazil => "pt-BR",
+            Self::ChineseSimplified => "zh-CN",
         }
     }
 
@@ -136,7 +150,8 @@ impl FromStr for Language {
         match normalized.as_str() {
             "en" | "en-us" | "en-gb" | "c" | "posix" => Ok(Self::English),
             "pt" | "pt-br" => Ok(Self::PortugueseBrazil),
-            _ => Err("supported languages: en, pt-BR"),
+            "zh" | "zh-cn" | "zh-hans" | "zh-hans-cn" => Ok(Self::ChineseSimplified),
+            _ => Err("supported languages: en, pt-BR, zh-CN"),
         }
     }
 }
@@ -223,7 +238,14 @@ impl Localizer {
             Self {
                 language,
                 bundle: Arc::new(bundle(language)),
-                diagnostics: Arc::new(diagnostic_templates(&english)),
+                // zh-CN localizes the web UI; CLI and diagnostics intentionally
+                // stay English, so matching English diagnostic templates here
+                // would only re-format English text back into English.
+                diagnostics: Arc::new(if language == Language::ChineseSimplified {
+                    Vec::new()
+                } else {
+                    diagnostic_templates(&english)
+                }),
                 fallback: Some(english),
             }
         }
@@ -517,6 +539,9 @@ fn bundle(language: Language) -> FluentBundle<FluentResource> {
         Language::PortugueseBrazil => {
             unic_langid::LanguageIdentifier::from_str("pt-BR").unwrap_or_default()
         }
+        Language::ChineseSimplified => {
+            unic_langid::LanguageIdentifier::from_str("zh-CN").unwrap_or_default()
+        }
     };
     let mut bundle = FluentBundle::new_concurrent(vec![tag]);
     // Paths, flags and identifiers must remain copyable in terminal output.
@@ -613,6 +638,13 @@ fn sources(language: Language) -> [&'static str; 5] {
             include_str!("../locales/pt-BR/cli-help.ftl"),
             include_str!("../locales/pt-BR/diagnostics.ftl"),
         ],
+        Language::ChineseSimplified => [
+            include_str!("../locales/zh-CN/common.ftl"),
+            include_str!("../locales/zh-CN/web.ftl"),
+            include_str!("../locales/en/cli.ftl"),
+            include_str!("../locales/en/cli-help.ftl"),
+            include_str!("../locales/en/diagnostics.ftl"),
+        ],
     }
 }
 
@@ -698,6 +730,9 @@ mod tests {
         for value in ["en", "en_US.UTF-8", "C", "C.UTF-8", "POSIX"] {
             assert_eq!(value.parse(), Ok(Language::English));
         }
+        for value in ["zh", "zh-CN", "zh_CN.UTF-8", "zh-Hans", "zh-Hans-CN", "ZH-cn"] {
+            assert_eq!(value.parse(), Ok(Language::ChineseSimplified));
+        }
         assert!("fr".parse::<Language>().is_err());
     }
 
@@ -713,6 +748,8 @@ mod tests {
             ("pt-BR;q=NaN", Language::English),
             ("pt-BR;q=2", Language::English),
             ("pt-BR;q=oops", Language::English),
+            ("zh-CN,zh;q=0.9,en;q=0.8", Language::ChineseSimplified),
+            ("en;q=0.5,zh-Hans;q=0.9", Language::ChineseSimplified),
             ("", Language::English),
         ] {
             assert_eq!(Language::negotiate(header), expected, "{header}");

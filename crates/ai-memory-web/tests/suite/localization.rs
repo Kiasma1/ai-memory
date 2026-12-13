@@ -33,14 +33,17 @@ async fn concurrent_languages_are_isolated_and_cookie_overrides_negotiation() {
             .body(Body::empty())
             .unwrap()
     };
-    let (pt, en) = tokio::join!(
+    let (pt, en, zh) = tokio::join!(
         router.clone().oneshot(request("pt-BR, en;q=0.5")),
-        router.clone().oneshot(request("en, pt-BR;q=0.1"))
+        router.clone().oneshot(request("en, pt-BR;q=0.1")),
+        router.clone().oneshot(request("zh-CN, zh;q=0.9, en;q=0.8"))
     );
     let pt = pt.unwrap();
     let en = en.unwrap();
+    let zh = zh.unwrap();
     assert_eq!(pt.headers()[header::CONTENT_LANGUAGE], "pt-BR");
     assert_eq!(en.headers()[header::CONTENT_LANGUAGE], "en");
+    assert_eq!(zh.headers()[header::CONTENT_LANGUAGE], "zh-CN");
     assert!(
         pt.headers()
             .get_all(header::VARY)
@@ -49,11 +52,29 @@ async fn concurrent_languages_are_isolated_and_cookie_overrides_negotiation() {
     );
     let pt = body(pt).await;
     let en = body(en).await;
+    let zh = body(zh).await;
     assert!(pt.contains("<html lang=\"pt-BR\""));
     assert!(pt.contains("Painel de memória"));
     assert!(!pt.contains("Memory dashboard"));
     assert!(en.contains("Memory dashboard"));
     assert!(pt.contains("Português (Brasil)"));
+    assert!(zh.contains("<html lang=\"zh-CN\""));
+    assert!(zh.contains("记忆仪表盘"));
+    assert!(!zh.contains("Memory dashboard"));
+    assert!(zh.contains("简体中文"));
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(header::ACCEPT_LANGUAGE, "en")
+                .header(header::COOKIE, "ai_memory_language=zh-CN")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.headers()[header::CONTENT_LANGUAGE], "zh-CN");
     let response = router
         .clone()
         .oneshot(
