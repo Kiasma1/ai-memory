@@ -43,7 +43,7 @@ pub mod workstream;
 pub use antigravity::{
     MAX_ANTIGRAVITY_OUTPUT_BYTES, MAX_EXTRA_TRANSCRIPT_ROOTS, TranscriptCursor, TranscriptPrompt,
     TranscriptRead, TranscriptReply, TranscriptTurnRead, antigravity_conversation_id,
-    antigravity_transcript_path, antigravity_transcript_path_with_roots,
+    antigravity_is_subagent, antigravity_transcript_path, antigravity_transcript_path_with_roots,
     enrich_antigravity_step_output, is_output_eligible, read_transcript_prompts,
     read_transcript_turn,
 };

@@ -407,6 +407,29 @@ pub fn antigravity_conversation_id(raw: &serde_json::Value) -> Option<&str> {
     .then_some(id)
 }
 
+/// True when an Antigravity hook payload comes from a spawned subagent or
+/// swarm worker conversation rather than a top-level user conversation.
+///
+/// Antigravity stamps child conversations with `rootConversationId` set to the
+/// parent conversation's id while giving the child its own `conversationId`.
+/// Top-level conversations either omit `rootConversationId` or set it equal to
+/// `conversationId`.
+#[must_use]
+pub fn antigravity_is_subagent(raw: &serde_json::Value) -> bool {
+    let Some(root) = raw
+        .get("rootConversationId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return false;
+    };
+    raw.get("conversationId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .is_some_and(|cid| !cid.is_empty() && cid != root)
+}
+
 /// Maximum number of operator-configured extra Antigravity transcript roots
 /// checked per hook invocation. Keeps canonicalization work bounded.
 pub const MAX_EXTRA_TRANSCRIPT_ROOTS: usize = 16;
@@ -1837,6 +1860,33 @@ mod tests {
         }
         assert_eq!(id("a".repeat(129).into()), None);
         assert_eq!(id(serde_json::json!(7)), None);
+    }
+
+    #[test]
+    fn subagent_is_detected_from_distinct_root_conversation_id() {
+        assert!(antigravity_is_subagent(&serde_json::json!({
+            "conversationId": "child-conv-1",
+            "rootConversationId": "root-conv-1",
+        })));
+        for top_level in [
+            serde_json::json!({ "conversationId": "root-conv-1" }),
+            serde_json::json!({ "conversationId": "root-conv-1", "rootConversationId": null }),
+            serde_json::json!({ "conversationId": "root-conv-1", "rootConversationId": "" }),
+            serde_json::json!({ "conversationId": "root-conv-1", "rootConversationId": "   " }),
+            serde_json::json!({
+                "conversationId": "root-conv-1",
+                "rootConversationId": "root-conv-1",
+            }),
+            serde_json::json!({
+                "conversationId": " root-conv-1 ",
+                "rootConversationId": "root-conv-1",
+            }),
+            serde_json::json!({ "conversationId": "", "rootConversationId": "root-conv-1" }),
+            serde_json::json!({ "rootConversationId": "root-conv-1" }),
+            serde_json::json!({ "conversationId": "child-conv-1", "rootConversationId": 7 }),
+        ] {
+            assert!(!antigravity_is_subagent(&top_level), "{top_level}");
+        }
     }
 
     /// `<home>/.gemini/<app>/brain/<conversation>/.system_generated/logs/<file>`

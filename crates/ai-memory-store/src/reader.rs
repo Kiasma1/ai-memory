@@ -10592,8 +10592,9 @@ impl ReaderPool {
         cwd_filter: Option<String>,
         owner_filter: OwnerFilter,
     ) -> StoreResult<Option<Handoff>> {
-        self.open_handoff_for(workspace_id, project_id, cwd_filter, owner_filter, None)
+        self.open_handoff_candidates(workspace_id, project_id, cwd_filter, owner_filter, None)
             .await
+            .map(|(_, latest)| latest)
     }
 
     /// [`Self::latest_open_handoff`] for automatic delivery to a starting
@@ -10618,7 +10619,37 @@ impl ReaderPool {
         owner_filter: OwnerFilter,
         busy_since: Timestamp,
     ) -> StoreResult<Option<Handoff>> {
-        self.open_handoff_for(
+        self.startup_handoff_candidates(
+            workspace_id,
+            project_id,
+            cwd_filter,
+            owner_filter,
+            busy_since,
+        )
+        .await
+        .map(|(deliverable, _)| deliverable)
+    }
+
+    /// Single-pass startup lookup returning `(deliverable, latest_open)`:
+    ///
+    /// - `deliverable` matches [`Self::startup_handoff`] (excluding automatic
+    ///   batons whose still-open source session captured work after
+    ///   `busy_since`);
+    /// - `latest_open` matches [`Self::latest_open_handoff`] (ignoring
+    ///   `busy_since`), letting `GET /handoff` surface a non-consuming notice
+    ///   for a held-back live checkpoint without running a second SQLite scan.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn startup_handoff_candidates(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        cwd_filter: Option<String>,
+        owner_filter: OwnerFilter,
+        busy_since: Timestamp,
+    ) -> StoreResult<(Option<Handoff>, Option<Handoff>)> {
+        self.open_handoff_candidates(
             workspace_id,
             project_id,
             cwd_filter,
@@ -10628,37 +10659,37 @@ impl ReaderPool {
         .await
     }
 
-    async fn open_handoff_for(
+    async fn open_handoff_candidates(
         &self,
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         cwd_filter: Option<String>,
         owner_filter: OwnerFilter,
         busy_since: Option<i64>,
-    ) -> StoreResult<Option<Handoff>> {
+    ) -> StoreResult<(Option<Handoff>, Option<Handoff>)> {
         self.with_conn(move |conn| {
             // Ownership belongs in the query, not just in
             // `is_handoff_candidate`: prompt-derived fields from another
             // operator must never be loaded or deserialized for this caller.
             let (owner_clause, owner_param) = handoff_owner_sql(&owner_filter, 3);
             let busy_index = if owner_param.is_some() { 4 } else { 3 };
-            let busy_clause = if busy_since.is_some() {
+            let busy_expr = if busy_since.is_some() {
                 format!(
-                    " AND (manual = 1 OR NOT EXISTS (SELECT 1 FROM sessions s \
+                    "(manual = 0 AND EXISTS (SELECT 1 FROM sessions s \
                          WHERE s.id = handoffs.from_session_id AND s.ended_at IS NULL \
                            AND EXISTS (SELECT 1 FROM observations o \
                                        WHERE o.session_id = s.id AND o.created_at > ?{busy_index})))"
                 )
             } else {
-                String::new()
+                "0".to_owned()
             };
             let sql = format!(
                 "SELECT id, workspace_id, project_id, from_session_id, from_agent, to_agent, \
                         cwd, summary, open_questions, next_steps, files_touched, state, \
                         created_at, accepted_by, accepted_at, accepted_by_session, \
-                        owner_user, accepted_by_user, manual \
+                        owner_user, accepted_by_user, manual, {busy_expr} AS source_busy \
                  FROM handoffs \
-                 WHERE workspace_id = ?1 AND project_id = ?2 AND state = 'open'{owner_clause}{busy_clause} \
+                 WHERE workspace_id = ?1 AND project_id = ?2 AND state = 'open'{owner_clause} \
                  ORDER BY created_at DESC"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -10670,19 +10701,42 @@ impl ReaderPool {
             if let Some(since) = busy_since.as_ref() {
                 binds.push(since);
             }
-            let rows = stmt.query_map(binds.as_slice(), row_to_handoff)?;
-            let mut selected: Option<Handoff> = None;
+            let rows = stmt.query_map(binds.as_slice(), |row| {
+                let handoff = row_to_handoff(row)?;
+                let source_busy: bool = row.get(19)?;
+                Ok((handoff, source_busy))
+            })?;
+            let mut deliverable: Option<Handoff> = None;
+            let mut latest_any: Option<Handoff> = None;
             for r in rows {
-                let handoff = r??;
-                if is_handoff_candidate(&handoff, cwd_filter.as_deref(), &owner_filter)
-                    && selected
+                let (handoff, source_busy) = r?;
+                let handoff = handoff?;
+                if !is_handoff_candidate(&handoff, cwd_filter.as_deref(), &owner_filter) {
+                    continue;
+                }
+                let better_any = latest_any
+                    .as_ref()
+                    .is_none_or(|current| prefer_handoff(&handoff, current).is_gt());
+                if busy_since.is_none() {
+                    if better_any {
+                        latest_any = Some(handoff);
+                    }
+                    continue;
+                }
+                if !source_busy
+                    && deliverable
                         .as_ref()
                         .is_none_or(|current| prefer_handoff(&handoff, current).is_gt())
                 {
-                    selected = Some(handoff);
+                    if better_any {
+                        latest_any = Some(handoff.clone());
+                    }
+                    deliverable = Some(handoff);
+                } else if better_any {
+                    latest_any = Some(handoff);
                 }
             }
-            Ok(selected)
+            Ok((deliverable, latest_any))
         })
         .await
     }

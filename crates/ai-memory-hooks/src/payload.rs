@@ -377,6 +377,9 @@ pub(crate) fn body_is_subagent(agent: AgentKind, raw: &serde_json::Value) -> boo
     if agent == AgentKind::Cline {
         return marked("parent_agent_id");
     }
+    if agent == AgentKind::AntigravityCli && crate::antigravity::antigravity_is_subagent(raw) {
+        return true;
+    }
     SUBAGENT_MARKER_KEYS.iter().copied().any(marked)
 }
 
@@ -3562,6 +3565,31 @@ mod tests {
         }
         // Another harness's `agent_id` still marks a subagent.
         assert!(body_is_subagent(AgentKind::ClaudeCode, &root));
+    }
+
+    /// Antigravity child conversations carry a `rootConversationId` distinct
+    /// from their own `conversationId`, while top-level conversations either
+    /// omit it or set it equal to `conversationId`.
+    #[test]
+    fn body_is_subagent_reads_antigravity_root_conversation_id() {
+        let root_same = serde_json::json!({
+            "conversationId": "agy-root-1",
+            "rootConversationId": "agy-root-1",
+        });
+        assert!(
+            !body_is_subagent(AgentKind::AntigravityCli, &root_same),
+            "equal rootConversationId is the top-level conversation"
+        );
+        let child = serde_json::json!({
+            "conversationId": "agy-child-1",
+            "rootConversationId": "agy-root-1",
+        });
+        assert!(
+            body_is_subagent(AgentKind::AntigravityCli, &child),
+            "distinct rootConversationId marks an Antigravity subagent"
+        );
+        // Unrelated harnesses ignore Antigravity's rootConversationId field.
+        assert!(!body_is_subagent(AgentKind::ClaudeCode, &child));
     }
 
     /// Gemini CLI names its events in its own vocabulary
