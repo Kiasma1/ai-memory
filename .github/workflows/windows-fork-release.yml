@@ -151,7 +151,7 @@ jobs:
           ZIP_NAME: ${{ steps.pkg.outputs.zip_name }}
         run: |
           $notes = @"
-          ## Windows x86_64 桌面整合包（`$env:TAG）
+          ## Windows x86_64 桌面整合包（$($env:TAG)）
 
           内含同目录协作双文件：
           - ``ai-memory.exe``（简体中文 Web UI + 4 篇核心中文文档 + Antigravity 子会话隔离与 10 分钟静音窗非消费通知）
