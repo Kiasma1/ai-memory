@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <strong>面向 AI 编程代理的跨会话长期记忆服务端（简体中文增强 &amp; Antigravity 深度优化版）</strong>
+  <strong>面向 AI 编程代理的跨会话长期记忆服务端（简体中文增强 &amp; Antigravity 深度优化 &amp; Windows 原生桌面端）</strong>
 </p>
 
 <p align="center">
@@ -15,39 +15,47 @@
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-green"></a>
 </p>
 
-> 本仓库 Fork 自 [`akitaonrails/ai-memory`](https://github.com/akitaonrails/ai-memory)（当前基线 `v3.7.5`），在保留上游全部能力与安全边界的基础上，补充了**原生简体中文 Web 控制台**以及面向 **Antigravity** 的**无黑洞跨会话交棒**与**子会话/Swarm 隔离**修复。
+> 本仓库 Fork 自 [`akitaonrails/ai-memory`](https://github.com/akitaonrails/ai-memory)（当前基线 `v3.7.5`），在保留上游全部能力与安全边界的基础上，补充了**原生简体中文 Web 控制台与核心文档**、面向 **Antigravity** 的**无黑洞跨会话交棒**与**子会话/Swarm 隔离**，以及轻量级 **Windows 原生 Win32 + WebView2 桌面控制台与托盘伴侣程序**。
 
 ---
 
 ## 本 Fork 的核心增强
 
-### 1. 原生简体中文 Web 控制台（`zh-CN`）
+### 1. 原生简体中文 Web 控制台与内置文档（`zh-CN`）
 - 基于上游内置 Fluent（`.ftl`）国际化框架新增完整简体中文资源（`crates/ai-memory-core/locales/zh-CN/common.ftl` 与 `web.ftl`），覆盖项目总览、收件箱、工作流、全局检索、知识图谱、学习回顾、服务健康页与管理后台。
-- 支持页面顶部下拉菜单一键切换 **简体中文 / English / Português (BR)**，并支持浏览器 `Accept-Language: zh-CN` 自动识别，无需第三方翻译脚本。
+- 全量汉化 4 篇核心内置文档（`docs/zh-CN/{features,usage,cookbook,agent-messaging}.md`），并经属性测试穷举校验：与英文标题层级 1:1 对齐、真实 Markdown HTML 渲染锚点 0 断链、相对路径不泄漏译文目录。
+- 支持顶部下拉菜单一键切换 **简体中文 / English / Português (BR)**，并支持 `Accept-Language: zh-CN` 自动识别。
 
 ### 2. Antigravity 10 分钟交棒静音黑洞修复（原生 Rust）
-- **背景问题**：Antigravity 没有原生 `SessionEnd` 事件，依赖每轮结束的 `Stop` 写入 `turn_checkpoint` 接力棒。上游为防止并行会话互抢上下文，在 `GET /handoff` 中设置了 10 分钟静音期（`LIVE_BATON_QUIET_PERIOD`）；而 `render_continuity_notice` 又会跳过已写入 checkpoint 的会话，导致用户**关掉旧对话后立刻开新对话**时出现长达 10 分钟的“零提示黑洞”。
+- **背景问题**：Antigravity 无原生 `SessionEnd` 事件，依赖每轮 `Stop` 写入 `turn_checkpoint`。上游为防止并行会话互抢上下文设置了 10 分钟静音期（`LIVE_BATON_QUIET_PERIOD`），导致关闭旧对话后立刻开新对话时出现 10 分钟“零提示黑洞”。
 - **本 Fork 修复**：
   - 完整保留 10 分钟 `busy_since` 自动认领保护，并行会话绝不互抢或误消费对方接力棒。
-  - 当项目内存在更新的活跃 checkpoint 接力棒（且不属于当前接收会话）时，`GET /handoff` 立即返回一条**非消费、仅元数据**的 `📬` 提示（仅包含 `handoff_id`、来源 agent、更新耗时以及服务端 `workspace`/`project` 名称，遵循与上游一致的防 Prompt 注入安全边界，绝不提前泄露未信任摘要正文）。
-  - 新对话中用户表示“继续”时，代理可立即携带精确 `handoff_id` 调用 `memory_handoff_accept` 实现零等待接续，同时不影响同项目其他并行会话的接力棒；若为无关新任务则直接忽略。
+  - 通过单趟 SQLite 查询 `startup_handoff_candidates` 在同一扫描中返回 `(deliverable, latest_open)`；当项目内存在优先度更高的活跃 checkpoint（含同微秒更精确 `cwd` 场景，且不属于当前接收会话，亦未被同源会话的新未覆盖工作取代）时，`GET /handoff` 立即返回一条**非消费、仅元数据**的 `📬` 提示（绝不泄露未信任摘要正文）。
+  - 统一对 `query.session_id` 做 `trim + SessionId::from_native` 规范化，保证自会话豁免与连续性提示完全一致。
 
 ### 3. Antigravity 子会话与 Swarm 节点隔离
-- 基于 Antigravity 实际 hook 载荷语义新增 `antigravity_is_subagent`：当 `rootConversationId` 非空且不等于 `conversationId` 时识别为子会话或 Swarm Worker；顶层对话（缺省或二者相等）不受影响。
-- **客户端防误领**：子会话触发 `SessionStart` 时直接跳过 `GET /handoff` 并返回 `{}`，不会误领或接收父工作区的交棒上下文。
-- **服务端防污染**：子会话接入 `body_is_subagent` 与 `child_session` 判定，其 `Stop`/`SessionEnd` 不会生成 checkpoint 页面或覆写主对话接力棒。
+- 新增 `antigravity_is_subagent`：当 `rootConversationId` 与 `conversationId` 均非空且 `SessionId::from_native` 规范化结果不同时判定为子会话或 Swarm Worker；顶层对话（缺省、相等或仅 UUID 大小写不同）不受影响。
+- **客户端防误领**：子会话触发 `SessionStart` 或首轮 `PreInvocation` 时直接跳过 `GET /handoff` 返回 `{}`；`Stop` 跳过助手回复抽取，合成的 `user-prompt` 保留 `rootConversationId`。
+- **服务端防污染**：接入 `body_is_subagent` 与 `child_session` 判定，子会话不会生成或覆写主对话接力棒。
+
+### 4. Windows 原生桌面控制台与系统托盘（`companions/ai-memory-windows`）
+- **纯 Rust Win32 GUI（~508 KB，零黑窗）**：与同目录 `ai-memory.exe` 双文件协作，不依赖 Node.js / Electron / .NET，完全替代 `.ps1`/`.vbs`/`.cmd` 脚本。
+- **懒加载 WebView2 + 关窗释放**：开机 `--minimized` 静默进托盘仅占约 **5 MB** 内存；点击窗口关闭（`X`）记住当前 `/web/...` 路径并销毁 WebView2 缩回托盘；重复双击快捷方式单实例唤醒主窗口。
+- **本机限定免密认证**：仅对严格匹配 `http://127.0.0.1:49374` 的请求在内存中响应 `BasicAuthenticationRequested`（直读 `auth-tokens\default`，不写 Cookie、不污染剪贴板）；一切外部链接按 `http(s)://` 白名单交给默认浏览器打开。
+- **托盘运维闭环**：三色状态灯（🟢 正常 / 🟡 积压或回灌中 / 🔴 已停止）、后台自动回灌积压 spool（连续两次无进展自动熔断）、手动回灌、一键热备份到 `D:\ai-memory-backups\`、`service-host.stop` 优雅停服、托盘勾选开机自启，以及「退出托盘（保活后台）」与「停止服务并退出」双入口。
 
 ---
 
 ## 分支结构与上游同步
 
-本 Fork 将上游可提交改动拆分为独立干净分支，仅在 `main` 整合发布并维护本中文 `README.md`：
+本 Fork 将每条能力拆为独立干净分支，仅在 `main` 整合发布并维护 Fork 文档与 Windows 发布工作流：
 
 | 分支 | 定位 | 说明 |
 | :--- | :--- | :--- |
-| `main` | 个人完整发布分支 | 基于上游 `v3.7.5`，合并了以下 2 个功能分支与本 Fork README |
-| `feat/web-zh-cn` | 独立 PR 分支 | 纯净的简体中文 Web UI 本地化（无 Fork 文档污染，可直接向上游提 PR） |
-| `fix/antigravity-handoff-blackout` | 独立 PR 分支 | 纯净的 Antigravity 静音窗口提示 + 子会话隔离原生修复及完整单测 |
+| `main` | 个人完整发布分支 | 基于上游 `v3.7.5`，整合以下 3 个功能分支、本 README 与 Windows Release 工作流 |
+| `feat/web-zh-cn` | 独立 PR 分支 | 简体中文 Web UI、4 篇核心中文文档与本地化/锚点属性测试 |
+| `fix/antigravity-handoff-blackout` | 独立 PR 分支 | Antigravity 静音窗口非消费通知、子会话隔离、反例修复与 384+ 随机 SQLite 属性测试 |
+| `feat/windows-desktop-app` | 独立功能分支 | `companions/ai-memory-windows/` 纯 Rust Win32 + WebView2 原生桌面壳（含重入回归测试） |
 
 ---
 
@@ -61,30 +69,21 @@ capture ──▶ consolidate ──▶ recall ──▶ handoff
  静默采集      写入 Wiki       + 开场简报   精确接力
 ```
 
-- **Markdown + Git 为唯一真源**：所有沉淀页面均为标准 `.md` 文件，可直接用 Obsidian 打开或 `grep` 检索；SQLite / FTS5 / 本地向量（如 `all-MiniLM-L6-v2`）均为可随时重建的派生索引。
+- **Markdown + Git 为唯一真源**：所有沉淀页面均为标准 `.md` 文件，可直接用 Obsidian 打开或 `grep` 检索；SQLite / FTS5 / 本地多语言向量（如 `intfloat/multilingual-e5-small` + `hs-rerank-1`）均为可随时重建的派生索引。
 - **默认零 LLM 调用即可完整运行**：采集、脱敏、规则摘要、全文与本地向量检索、跨会话交棒均无需配置外部大模型 API Key；LLM 摘要与睡眠整理为可选增强项。
-- **典型数据目录布局**：
-
-```text
-<data_dir>/
-├── wiki/    # Git 版本化的 Markdown 知识库（唯一真源）
-├── raw/     # 脱敏后的托管工作流片段
-├── db/      # SQLite 索引（FTS5、实体图谱、向量嵌入）
-├── models/  # 本地嵌入模型与重排模型缓存
-└── logs/    # 滚动运行日志
-```
 
 ---
 
-## Windows 源码构建与部署指南
+## Windows 获取、构建与部署指南
 
 > 完整跨平台安装方式（Linux / macOS / WSL2 / Docker / Homebrew / AUR / Scoop）请参阅上游文档 [`docs/install.md`](docs/install.md) 与 [`docs/windows.md`](docs/windows.md)。
 
-### 1. 环境准备
-- Rust `stable` 工具链（1.95+，Windows MSVC）与 Git。
+### 方式 A：通过 GitHub Actions 自动打包 Release（换机即用）
+本仓库内置 [`.github/workflows/windows-fork-release.yml`](.github/workflows/windows-fork-release.yml)，支持两种触发方式（与上游 `v*.*.*` 发布流零冲突）：
+- **推送标签自动发版**：`git tag win-v3.7.5-1 && git push origin win-v3.7.5-1`，自动在 GitHub Releases 产出 `ai-memory-windows-x86_64-win-v3.7.5-1.zip`（含 `ai-memory.exe` + `ai-memory-windows.exe`）与 `SHA256SUMS.txt`。
+- **网页端手动触发**：在仓库 **Actions → `windows-fork-release` → Run workflow** 点击运行；留空 `release_tag` 仅产出构建产物，填入标签名同步发布 Release。
 
-### 2. 低内存占用的 Release 编译（推荐）
-默认高并发 + LTO 编译在 Windows 笔记本上容易触发内存或系统盘空间不足，建议使用以下参数将构建缓存放到独立磁盘分区：
+### 方式 B：本地源码构建（低内存占用推荐参数）
 
 ```powershell
 git clone https://github.com/Kiasma1/ai-memory.git
@@ -94,37 +93,59 @@ $env:CARGO_TARGET_DIR = "D:\temp\ai-memory-target"
 $env:CARGO_PROFILE_RELEASE_LTO = "off"
 $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16"
 
+# 1. 编译核心服务端 CLI
 cargo +stable build --release --locked -j 2 -p ai-memory-cli --bin ai-memory
+
+# 2. 编译 ~508 KB 原生桌面端与托盘
+cargo +stable build --release --locked --manifest-path companions/ai-memory-windows/Cargo.toml
 ```
 
-编译产物位于 `D:\temp\ai-memory-target\release\ai-memory.exe`。
+### 部署与初始化
 
-### 3. 覆盖安装与初始化
 ```powershell
-# 首次安装：初始化数据目录、自签本地令牌与后台服务
-ai-memory setup
+$progDir = "$env:LOCALAPPDATA\Programs\ai-memory"
+New-Item -ItemType Directory -Force -Path $progDir | Out-Null
 
-# 已有安装升级：先停止旧的 service-host / serve，再替换二进制
-Copy-Item "D:\temp\ai-memory-target\release\ai-memory.exe" "$env:LOCALAPPDATA\Programs\ai-memory\ai-memory.exe" -Force
+# 已有安装升级前先停旧服务（或右键托盘点「停止服务并退出」）
+Copy-Item "D:\temp\ai-memory-target\release\ai-memory.exe" "$progDir\ai-memory.exe" -Force
+Copy-Item "D:\temp\ai-memory-target\release\ai-memory-windows.exe" "$progDir\ai-memory-windows.exe" -Force
+
+# 首次安装初始化数据目录与各 Agent Hook
+& "$progDir\ai-memory.exe" setup
+
+# 验证原生桌面端自检（不弹窗）
+& "$progDir\ai-memory-windows.exe" --self-test
 ```
 
-### 4. 代理环境与 Antigravity 推荐配置
-- **本地回环免代理**：若系统启用了全局 HTTP 代理，请确保为 `ai-memory` 进程注入 `NO_PROXY=localhost,127.0.0.1,::1`，避免本地 `127.0.0.1:49374` Hook 与 MCP 通信被代理拦截。
-- **并行会话友好交棒**：在 `%LOCALAPPDATA%\ai-memory\config.toml` 中可配置非自动消费模式，由新会话按需显式认领接力棒：
+部署完成后直接双击 `ai-memory-windows.exe`（可发送到桌面快捷方式），右键托盘勾选「开机自启」即可常驻。
+
+### 推荐运行配置（代理环境 + 零 LLM 本地检索 + 并行友好交棒）
+- **本地回环免代理**：若开启全局代理，请为系统或客户端注入 `NO_PROXY=localhost,127.0.0.1,::1`（桌面壳已自动注入）。
+- **推荐 `%LOCALAPPDATA%\ai-memory\config.toml` 关键项**：
 
 ```toml
+embedding_provider = "local"
+embedding_model = "intfloat/multilingual-e5-small"
+reranker = "local"
+
 [handoff]
 claim_on_session_start = false
+
+[decay]
+compact_cold_episodic = true
+dedup_cold_clusters = true
 ```
 
-- **可选：运行本地测试验证改动**：
+### 运行全部属性测试与回归测试
 
 ```powershell
 $env:NO_PROXY = "localhost,127.0.0.1,::1"
-cargo +stable test --release --locked -j 2 -p ai-memory-core i18n
-cargo +stable test --release --locked -j 2 -p ai-memory-web localization
-cargo +stable test --release --locked -j 2 -p ai-memory-hooks --lib -- antigravity recent_checkpoint offer_mode body_is_subagent
-cargo +stable test --release --locked -j 2 -p ai-memory-cli --lib -- antigravity
+cargo +stable test --locked -j 2 -p ai-memory-core -- i18n::
+cargo +stable test --locked -j 2 -p ai-memory-web -- documentation::tests
+cargo +stable test --locked -j 2 -p ai-memory-store -- prop_startup_handoff_candidates
+cargo +stable test --locked -j 2 -p ai-memory-hooks -- prop_antigravity_is_subagent prop_body_is_subagent_antigravity prop_handoff_notices_never_leak prop_recent_checkpoint_arbitration
+cargo +stable test --locked -j 2 -p ai-memory-cli -- prop_antigravity_subagent_isolation
+cargo +stable test --locked --manifest-path companions/ai-memory-windows/Cargo.toml
 ```
 
 ---
@@ -133,14 +154,14 @@ cargo +stable test --release --locked -j 2 -p ai-memory-cli --lib -- antigravity
 
 | 文档 | 说明 |
 | :--- | :--- |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 系统数据流、Crate 分层、安全不变量与 `config.toml` 完整配置参考 |
-| [`docs/cookbook.md`](docs/cookbook.md) | 场景速查表：检索记忆、固化项目规则、导入历史资料、跨项目协作 |
-| [`docs/usage.md`](docs/usage.md) | 日常使用：交棒协议、MCP 工具、Web 控制台与规则优先级 |
-| [`docs/windows.md`](docs/windows.md) | Windows 原生 / WSL2 / Docker 部署指南与已知注意事项 |
-| [`docs/security.md`](docs/security.md) & [`DATA_HANDLING.md`](DATA_HANDLING.md) | 隐私脱敏边界、多用户鉴权与数据流说明 |
-| [`docs/llm-providers.md`](docs/llm-providers.md) & [`docs/support-matrix.md`](docs/support-matrix.md) | 可选 LLM / 本地嵌入模型配置与 20+ 代理支持矩阵 |
+| [`docs/zh-CN/features.md`](docs/zh-CN/features.md) | 功能总览、前置条件、启用与核验（简体中文） |
+| [`docs/zh-CN/usage.md`](docs/zh-CN/usage.md) | 日常使用：交棒协议、MCP 工具、Web 控制台与规则优先级（简体中文） |
+| [`docs/zh-CN/cookbook.md`](docs/zh-CN/cookbook.md) | 场景速查表：导入已有知识库、多 Agent 协作与运维排障（简体中文） |
+| [`docs/zh-CN/agent-messaging.md`](docs/zh-CN/agent-messaging.md) | 跨项目 Agent 消息收件箱与安全边界（简体中文） |
+| [`companions/ai-memory-windows/README.md`](companions/ai-memory-windows/README.md) | Windows 原生 WebView2 桌面控制台与托盘说明 |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 系统数据流、Crate 分层、安全不变量与 `config.toml` 完整参考 |
 
-内置 Web 控制台（默认 `http://127.0.0.1:49374/web`）也自带 `/web/docs` 在线文档与更新日志。
+内置 Web 控制台（`http://127.0.0.1:49374/web`）也直接集成 `/web/docs` 在线中文文档与更新日志。
 
 ---
 

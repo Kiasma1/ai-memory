@@ -1,0 +1,175 @@
+name: windows-fork-release
+
+# Fork-specific Windows x86_64 release pipeline.
+# Uses `win-v*` tags (and manual `workflow_dispatch`) so it never collides
+# with upstream's `v*.*.*` multi-platform release workflow.
+on:
+  push:
+    tags:
+      - 'win-v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional release tag (e.g. win-v3.7.5-1). Leave blank to upload Actions artifact only.'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-fork-release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows-bundle:
+    name: build & package Windows x86_64 bundle
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify Rust toolchain
+        shell: pwsh
+        run: |
+          rustup show active-toolchain
+          rustc -V
+          cargo -V
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266
+        with:
+          workspaces: |
+            . -> target
+            companions/ai-memory-windows -> companions/ai-memory-windows/target
+
+      - name: Lint and test ai-memory-windows
+        shell: pwsh
+        run: |
+          cargo clippy --locked --manifest-path companions/ai-memory-windows/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path companions/ai-memory-windows/Cargo.toml
+
+      - name: Build ai-memory.exe (release)
+        shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_LTO: off
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+        run: |
+          cargo build --release --locked --bin ai-memory
+
+      - name: Build ai-memory-windows.exe (release)
+        shell: pwsh
+        run: |
+          cargo build --release --locked --manifest-path companions/ai-memory-windows/Cargo.toml
+
+      - name: Smoke-test built binaries
+        shell: pwsh
+        run: |
+          .\target\release\ai-memory.exe --version
+          $selfOut = (& .\companions\ai-memory-windows\target\release\ai-memory-windows.exe --self-test 2>&1 | Out-String).Trim()
+          Write-Host "SELF_TEST=$selfOut"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Windows bundle and checksums
+        id: pkg
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') {
+              $env:GITHUB_REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+              $env:INPUT_TAG.Trim()
+          } else {
+              "dev-$($env:GITHUB_SHA.Substring(0, 8))"
+          }
+          $publish = ($env:GITHUB_REF_TYPE -eq 'tag') -or (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG))
+
+          $stage = Join-Path $PWD 'dist\ai-memory-windows-x86_64'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          Copy-Item 'target\release\ai-memory.exe' (Join-Path $stage 'ai-memory.exe')
+          Copy-Item 'companions\ai-memory-windows\target\release\ai-memory-windows.exe' (Join-Path $stage 'ai-memory-windows.exe')
+
+          $quickstart = @"
+          ai-memory Windows x86_64 Bundle ($tag)
+          =====================================
+
+          1. 解压到 %LOCALAPPDATA%\Programs\ai-memory\（保留两个 exe 在同一目录）：
+             - ai-memory.exe          （核心服务端 / CLI / Hook / MCP）
+             - ai-memory-windows.exe  （~508 KB 原生 WebView2 桌面控制台 + 系统托盘）
+
+          2. 首次使用在终端执行一次初始化并安装 Agent Hook：
+             ai-memory.exe setup
+
+          3. 双击 ai-memory-windows.exe 即可：
+             - 自动拉起后台常驻服务（无黑窗）
+             - 仅对本机 http://127.0.0.1:49374 免密直达简体中文看板
+             - 关闭窗口（X）自动销毁 WebView2 退回托盘（仅占 ~5 MB）
+             - 右键托盘支持：自动/手动回灌积压、一键热备份、勾选开机自启、保活退出或全停
+          "@
+          Set-Content -Path (Join-Path $stage 'README-Windows.txt') -Value $quickstart -Encoding UTF8
+
+          $zipName = "ai-memory-windows-x86_64-$tag.zip"
+          $zipPath = Join-Path $PWD "dist\$zipName"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+
+          $sumsPath = Join-Path $PWD 'dist\SHA256SUMS.txt'
+          $lines = @(
+              "$((Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant())  $zipName",
+              "$((Get-FileHash -Algorithm SHA256 (Join-Path $stage 'ai-memory.exe')).Hash.ToLowerInvariant())  ai-memory.exe",
+              "$((Get-FileHash -Algorithm SHA256 (Join-Path $stage 'ai-memory-windows.exe')).Hash.ToLowerInvariant())  ai-memory-windows.exe"
+          )
+          Set-Content -Path $sumsPath -Value $lines -Encoding ASCII
+          Get-Content $sumsPath
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "publish=$publish" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ai-memory-windows-x86_64-${{ steps.pkg.outputs.tag }}
+          path: |
+            dist/${{ steps.pkg.outputs.zip_name }}
+            dist/SHA256SUMS.txt
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: ${{ steps.pkg.outputs.publish == 'True' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.pkg.outputs.tag }}
+          ZIP_NAME: ${{ steps.pkg.outputs.zip_name }}
+        run: |
+          $notes = @"
+          ## Windows x86_64 桌面整合包（`$env:TAG）
+
+          内含同目录协作双文件：
+          - ``ai-memory.exe``（简体中文 Web UI + 4 篇核心中文文档 + Antigravity 子会话隔离与 10 分钟静音窗非消费通知）
+          - ``ai-memory-windows.exe``（~508 KB 纯 Rust 原生 Win32 + WebView2 桌面控制台与三色系统托盘）
+
+          ### 快速安装
+          1. 解压 ``$env:ZIP_NAME`` 到 ``%LOCALAPPDATA%\Programs\ai-memory\``
+          2. 首次运行在终端执行 ``ai-memory.exe setup``
+          3. 双击 ``ai-memory-windows.exe`` 启动（右键托盘可一键勾选开机自启、热备份与手动回灌）
+          "@
+          $notesFile = Join-Path $PWD 'dist\release-notes.md'
+          Set-Content -Path $notesFile -Value $notes -Encoding UTF8
+
+          gh release view "$env:TAG" > $null 2>&1
+          if ($LASTEXITCODE -eq 0) {
+              gh release upload "$env:TAG" "dist\$env:ZIP_NAME" "dist\SHA256SUMS.txt" --clobber
+          } else {
+              gh release create "$env:TAG" "dist\$env:ZIP_NAME" "dist\SHA256SUMS.txt" `
+                --title "ai-memory Windows $env:TAG" `
+                --notes-file "$notesFile"
+          }
