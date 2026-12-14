@@ -3592,6 +3592,56 @@ mod tests {
         assert!(!body_is_subagent(AgentKind::ClaudeCode, &child));
     }
 
+    #[test]
+    fn prop_body_is_subagent_antigravity_and_harness_isolation() {
+        let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next_u64 = || {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let other_agents = [
+            AgentKind::ClaudeCode,
+            AgentKind::Codex,
+            AgentKind::Grok,
+            AgentKind::Cline,
+            AgentKind::OpenCode,
+            AgentKind::Omp,
+        ];
+        let pool = [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!("   "),
+            serde_json::json!("11111111-2222-3333-4444-5555555555ab"),
+            serde_json::json!("11111111-2222-3333-4444-5555555555AB"),
+            serde_json::json!("22222222-2222-3333-4444-5555555555cd"),
+            serde_json::json!("agy-root"),
+            serde_json::json!("agy-child"),
+        ];
+        for case in 0..256u64 {
+            let cid = pool[(next_u64() as usize) % pool.len()].clone();
+            let root = pool[(next_u64() as usize) % pool.len()].clone();
+            let raw = serde_json::json!({
+                "conversationId": cid,
+                "rootConversationId": root,
+            });
+            let agy = body_is_subagent(AgentKind::AntigravityCli, &raw);
+            assert_eq!(
+                agy,
+                crate::antigravity::antigravity_is_subagent(&raw),
+                "case {case}: Antigravity body_is_subagent must match antigravity_is_subagent"
+            );
+            for agent in other_agents {
+                assert!(
+                    !body_is_subagent(agent, &raw),
+                    "case {case}: {agent:?} must ignore Antigravity rootConversationId ({raw})"
+                );
+            }
+        }
+    }
+
     /// Gemini CLI names its events in its own vocabulary
     /// (<https://github.com/google-gemini/gemini-cli/blob/5a5c7180ff3f0a02511f54b54db7f228d4982a30/docs/hooks/reference.md>).
     #[test]

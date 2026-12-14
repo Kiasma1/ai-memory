@@ -9731,6 +9731,185 @@ mod tests {
         );
     }
 
+    /// Property test across Antigravity hook boundaries (SessionStart, first
+    /// PreInvocation, and Stop):
+    /// 1. Distinct `(conversationId, rootConversationId)` never fetches `/handoff`
+    ///    on either `session-start` or `pre-invocation(0)`.
+    /// 2. Case-differing identical UUIDs (Counterexample #2) ARE top-level
+    ///    conversations and still fetch/inject `/handoff`.
+    /// 3. Subagent `stop` always preserves `rootConversationId` on synthesized
+    ///    `user-prompt` events and never extracts `_ai_memory_assistant`.
+    #[tokio::test]
+    async fn prop_antigravity_subagent_isolation_across_boundaries() {
+        use std::io::Write as _;
+
+        let mut seed: u64 = 0x243F_6A88_85A3_08D3;
+        let mut next_u64 = || {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let mut gen_uuid = || {
+            let mut b = [0u8; 16];
+            b[..8].copy_from_slice(&next_u64().to_le_bytes());
+            b[8..].copy_from_slice(&next_u64().to_le_bytes());
+            uuid::Uuid::from_bytes(b).to_string()
+        };
+
+        for trial in 0..8u64 {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join("data");
+            let root_id = gen_uuid();
+            let child_id = gen_uuid();
+            let event = if trial % 2 == 0 {
+                "session-start"
+            } else {
+                ANTIGRAVITY_PRE_INVOCATION_EVENT
+            };
+
+            // Distinct child UUID must never issue GET /handoff on either start boundary.
+            let (base, mut requests) = serve_requests("200 OK", "PARENT-ONLY-BATON").await;
+            let mut payload = serde_json::json!({
+                "conversationId": child_id,
+                "rootConversationId": root_id,
+                "workspacePaths": [tmp.path()],
+                "modelName": "gemini-3-pro",
+            });
+            if event == ANTIGRAVITY_PRE_INVOCATION_EVENT {
+                payload["invocationNum"] = serde_json::json!(0);
+                payload["initialNumSteps"] = serde_json::json!(1);
+            }
+            let mut stdout = Vec::new();
+            run_with_payload(
+                Some(data_dir.clone()),
+                antigravity_hook_args(event, &base),
+                payload.to_string(),
+                &mut stdout,
+                |_, _| Ok(()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(stdout, b"{}\n", "trial {trial} ({event}) child stdout");
+            while let Some(req) = first_request(&mut requests).await {
+                assert!(
+                    !req.starts_with("GET /handoff?"),
+                    "trial {trial} ({event}): child fetched handoff: {req}"
+                );
+            }
+
+            // Counterexample #2: case-differing identical UUIDs MUST fetch /handoff.
+            let (base, mut requests) = serve_requests("200 OK", "TOP-LEVEL-BATON").await;
+            let mut root_payload = serde_json::json!({
+                "conversationId": root_id,
+                "rootConversationId": root_id.to_ascii_uppercase(),
+                "workspacePaths": [tmp.path()],
+                "modelName": "gemini-3-pro",
+            });
+            if event == ANTIGRAVITY_PRE_INVOCATION_EVENT {
+                root_payload["invocationNum"] = serde_json::json!(0);
+                root_payload["initialNumSteps"] = serde_json::json!(1);
+            }
+            let mut stdout = Vec::new();
+            run_with_payload(
+                Some(data_dir.clone()),
+                antigravity_hook_args(event, &base),
+                root_payload.to_string(),
+                &mut stdout,
+                |_, _| Ok(()),
+            )
+            .await
+            .unwrap();
+            let out: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(
+                out,
+                serde_json::json!({
+                    "injectSteps": [{"systemMessage": {"systemMessage": "TOP-LEVEL-BATON"}}]
+                }),
+                "trial {trial} ({event}): mixed-case same UUID must be top-level"
+            );
+            let mut saw_handoff = false;
+            while let Some(req) = first_request(&mut requests).await {
+                if req.starts_with("GET /handoff?") {
+                    saw_handoff = true;
+                }
+            }
+            assert!(saw_handoff, "trial {trial} ({event}): top-level missed GET /handoff");
+
+            // Subagent Stop preserves rootConversationId and skips reply extraction.
+            let home = tmp.path().join("home");
+            let workspace = tmp.path().join("repo");
+            std::fs::create_dir_all(&workspace).unwrap();
+            let stop_data = tmp.path().join("stop-data");
+            let transcript = agy_transcript(&home, &child_id);
+            append_user_input(&transcript, 1, &format!("Subagent task {trial}"));
+            let mut f = std::fs::OpenOptions::new().append(true).open(&transcript).unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-10-18T10:00:05Z",
+                    "content": format!("Private subagent reply {trial}"),
+                })
+            )
+            .unwrap();
+            let mut args = antigravity_hook_args("stop", &dead_server_url());
+            args.capture_assistant = true;
+            let stop_payload = agy_event_payload(
+                &child_id,
+                &workspace,
+                &transcript,
+                serde_json::json!({
+                    "rootConversationId": root_id,
+                    "executionNum": 0,
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": true,
+                }),
+            );
+            run_with_payload_in_home(
+                Some(stop_data.clone()),
+                args,
+                stop_payload,
+                &mut Vec::new(),
+                |_, _| Ok(()),
+                Some(home),
+                RuntimeEnv::from_process(),
+            )
+            .await
+            .unwrap();
+            let entries = take_spooled_entries(&stop_data);
+            let prompt_body: serde_json::Value = serde_json::from_str(
+                &entries
+                    .iter()
+                    .find(|e| query_param(&e.url, "event") == Some("user-prompt"))
+                    .expect("spooled prompt")
+                    .body,
+            )
+            .unwrap();
+            assert_eq!(
+                prompt_body.get("rootConversationId").and_then(|v| v.as_str()),
+                Some(root_id.as_str()),
+                "trial {trial}: synthesized prompt lost rootConversationId"
+            );
+            let stop_body: serde_json::Value = serde_json::from_str(
+                &entries
+                    .iter()
+                    .find(|e| query_param(&e.url, "event") == Some("stop"))
+                    .expect("spooled stop")
+                    .body,
+            )
+            .unwrap();
+            assert!(
+                stop_body.get("_ai_memory_assistant").is_none(),
+                "trial {trial}: subagent stop leaked reply: {stop_body}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn antigravity_first_pre_invocation_starts_the_conversation_without_session_start() {
         let tmp = tempfile::tempdir().unwrap();

@@ -20624,4 +20624,214 @@ mod tests {
             "a page with no session evidence must be absent, not defaulted"
         );
     }
+
+    #[tokio::test]
+    async fn prop_startup_handoff_candidates_matches_reference_spec() {
+        let mut seed: u64 = 0xA076_1D64_78BD_642F;
+        let mut next_u64 = || {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store.writer.get_or_create_workspace("prop-ws").await.unwrap();
+        let cwds = [None, Some("/repo"), Some("/repo/sub"), Some("/repo/sub/deep"), Some("/other")];
+        let owners = [None, Some("user:alice"), Some("user:bob")];
+        let base_us: i64 = 1_760_000_000_000_000;
+        let busy_since_us: i64 = base_us + 500_000_000;
+        let busy_since = jiff::Timestamp::from_microsecond(busy_since_us).unwrap();
+
+        for world in 0..32u64 {
+            let proj = store
+                .writer
+                .get_or_create_project(ws, format!("prop-proj-{world}"), None)
+                .await
+                .unwrap();
+
+            // Create 4 sessions with varied open/ended state and observation timestamps.
+            let mut sessions = Vec::new();
+            for s in 0..4usize {
+                let sid = SessionId::new();
+                let is_open = (next_u64() % 2) == 0;
+                let obs_us = match next_u64() % 3 {
+                    0 => busy_since_us - 10_000_000, // quiet (< busy_since)
+                    1 => busy_since_us,              // boundary (== busy_since, NOT busy)
+                    _ => busy_since_us + 10_000_000, // busy (> busy_since)
+                };
+                store
+                    .writer
+                    .begin_session(NewSession {
+                        occurred_at: None,
+                        id: sid,
+                        workspace_id: ws,
+                        project_id: proj,
+                        agent_kind: AgentKind::AntigravityCli,
+                        cwd: cwds[(next_u64() as usize) % cwds.len()].map(Into::into),
+                        actor_user: None,
+                        origin: None,
+                    })
+                    .await
+                    .unwrap();
+                store
+                    .writer
+                    .insert_observation(ai_memory_core::Sanitized::new(
+                        ai_memory_core::NewObservation {
+                            occurred_at: Some(obs_us),
+                            session_id: sid,
+                            workspace_id: ws,
+                            project_id: proj,
+                            kind: ai_memory_core::ObservationKind::UserPrompt,
+                            extension: None,
+                            source_event: None,
+                            title: format!("obs-{s}"),
+                            body: "work".into(),
+                            importance: 5,
+                            file_path: None,
+                            trust_class: None,
+                        },
+                        &ai_memory_core::Sanitizer::builtin(),
+                    ))
+                    .await
+                    .unwrap();
+                if !is_open {
+                    store.writer.end_session(sid, None).await.unwrap();
+                }
+                sessions.push((sid, is_open && obs_us > busy_since_us));
+            }
+
+            // Insert 6 open handoffs with deliberate microsecond collisions,
+            // mixed manual/auto flags, hierarchical cwds, and multi-owner buckets.
+            let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+            let mut busy_by_id = std::collections::HashMap::new();
+            for h in 0..6usize {
+                let manual = (next_u64() % 4) == 0;
+                let (from_sid, sid_busy) = if manual && (next_u64() % 2 == 0) {
+                    (None, false)
+                } else {
+                    let (sid, busy) = sessions[(next_u64() as usize) % sessions.len()];
+                    (Some(sid), busy)
+                };
+                let cwd = cwds[(next_u64() as usize) % cwds.len()].map(std::path::PathBuf::from);
+                let owner = owners[(next_u64() as usize) % owners.len()].map(str::to_owned);
+                // Only 3 timestamp buckets so timestamp ties occur constantly.
+                let created_us = base_us + ((next_u64() % 3) as i64) * 1_000_000;
+                let hid = store
+                    .writer
+                    .insert_handoff(NewHandoff {
+                        workspace_id: ws,
+                        project_id: proj,
+                        from_session_id: from_sid,
+                        from_agent: AgentKind::AntigravityCli,
+                        to_agent: None,
+                        cwd,
+                        summary: format!("world-{world}-h-{h}"),
+                        open_questions: vec![],
+                        next_steps: vec![],
+                        files_touched: vec![],
+                        owner_user: owner,
+                    })
+                    .await
+                    .unwrap();
+                conn.execute(
+                    "UPDATE handoffs SET created_at = ?1, manual = ?2 WHERE id = ?3",
+                    rusqlite::params![created_us, i64::from(manual), hid.as_bytes()],
+                )
+                .unwrap();
+                busy_by_id.insert(hid, !manual && sid_busy);
+            }
+            drop(conn);
+
+            let query_cwds = [None, Some("/repo/sub/deep".to_owned()), Some("/other".to_owned())];
+            let query_owners = [
+                OwnerFilter::Unattributed,
+                OwnerFilter::User("user:alice".into()),
+                OwnerFilter::User("user:bob".into()),
+                OwnerFilter::Any,
+            ];
+
+            for q_cwd in &query_cwds {
+                for q_owner in &query_owners {
+                    let (deliv, latest) = store
+                        .reader
+                        .startup_handoff_candidates(
+                            ws,
+                            proj,
+                            q_cwd.clone(),
+                            q_owner.clone(),
+                            busy_since,
+                        )
+                        .await
+                        .unwrap();
+                    let ref_deliv = store
+                        .reader
+                        .startup_handoff(ws, proj, q_cwd.clone(), q_owner.clone(), busy_since)
+                        .await
+                        .unwrap();
+                    let ref_latest = store
+                        .reader
+                        .latest_open_handoff(ws, proj, q_cwd.clone(), q_owner.clone())
+                        .await
+                        .unwrap();
+
+                    // Invariant 1: single-pass matches both reference queries.
+                    assert_eq!(
+                        deliv.as_ref().map(|h| h.scope.id),
+                        ref_deliv.as_ref().map(|h| h.scope.id),
+                        "world {world} cwd={q_cwd:?} owner={q_owner:?}"
+                    );
+                    assert_eq!(
+                        latest.as_ref().map(|h| h.scope.id),
+                        ref_latest.as_ref().map(|h| h.scope.id),
+                        "world {world} cwd={q_cwd:?} owner={q_owner:?}"
+                    );
+
+                    // Invariant 2: latest_open dominates deliverable under prefer_handoff.
+                    if let (Some(d), Some(l)) = (&deliv, &latest) {
+                        assert_ne!(
+                            super::prefer_handoff(l, d),
+                            std::cmp::Ordering::Less,
+                            "world {world}: latest_open must >=_prefer deliverable"
+                        );
+                    }
+                    // Invariant 3: a manual latest_open is never held back.
+                    if let Some(l) = &latest
+                        && l.origin.is_manual()
+                    {
+                        assert_eq!(
+                            deliv.as_ref().map(|d| d.scope.id),
+                            Some(l.scope.id),
+                            "world {world}: manual latest_open must equal deliverable"
+                        );
+                    }
+                    // Invariant 4: deliverable auto handoff is never busy.
+                    if let Some(d) = &deliv {
+                        assert!(
+                            !busy_by_id[&d.scope.id],
+                            "world {world}: deliverable handoff must not be busy"
+                        );
+                    }
+                    // Invariant 5: multi-tenant owner isolation.
+                    for chosen in [deliv.as_ref(), latest.as_ref()].into_iter().flatten() {
+                        match q_owner {
+                            OwnerFilter::Unattributed => assert!(
+                                chosen.origin.owner_user.is_none(),
+                                "world {world}: unattributed caller saw owned row"
+                            ),
+                            OwnerFilter::User(u) => assert!(
+                                chosen.origin.owner_user.is_none()
+                                    || chosen.origin.owner_user.as_deref() == Some(u.as_str()),
+                                "world {world}: user {u} saw another owner's row: {:?}",
+                                chosen.origin.owner_user
+                            ),
+                            OwnerFilter::Any => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

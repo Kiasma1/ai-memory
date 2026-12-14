@@ -29,7 +29,9 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
-use ai_memory_core::{OBSERVATION_BODY_MAX_BYTES, Sanitizer, truncate_utf8_bytes_head_tail};
+use ai_memory_core::{
+    OBSERVATION_BODY_MAX_BYTES, Sanitizer, SessionId, truncate_utf8_bytes_head_tail,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::assistant_capture::ASSISTANT_MESSAGE_MAX_INPUT_BYTES;
@@ -427,7 +429,11 @@ pub fn antigravity_is_subagent(raw: &serde_json::Value) -> bool {
     raw.get("conversationId")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
-        .is_some_and(|cid| !cid.is_empty() && cid != root)
+        .is_some_and(|cid| {
+            !cid.is_empty()
+                && cid != root
+                && SessionId::from_native(cid) != SessionId::from_native(root)
+        })
 }
 
 /// Maximum number of operator-configured extra Antigravity transcript roots
@@ -3107,6 +3113,101 @@ mod tests {
                 safe.reply.as_ref().map(|r| r.text.as_str()),
                 Some(compact_cut.as_str()),
                 "symlinked sibling transcript_full.jsonl must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn prop_antigravity_is_subagent_invariants() {
+        fn next_u64(seed: &mut u64) -> u64 {
+            *seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn gen_uuid(seed: &mut u64, upper: bool) -> String {
+            let mut bytes = [0u8; 16];
+            bytes[..8].copy_from_slice(&next_u64(seed).to_le_bytes());
+            bytes[8..].copy_from_slice(&next_u64(seed).to_le_bytes());
+            let s = uuid::Uuid::from_bytes(bytes).to_string();
+            if upper { s.to_ascii_uppercase() } else { s }
+        }
+        fn gen_id_val(seed: &mut u64) -> serde_json::Value {
+            match next_u64(seed) % 9 {
+                0 => serde_json::Value::Null,
+                1 => serde_json::json!(next_u64(seed) % 1000),
+                2 => serde_json::json!(true),
+                3 => serde_json::json!(""),
+                4 => serde_json::json!("   \t\n  "),
+                5 => serde_json::json!(gen_uuid(seed, false)),
+                6 => serde_json::json!(format!("  {}  ", gen_uuid(seed, true))),
+                7 => serde_json::json!(format!("agy-conv-{}", next_u64(seed) % 32)),
+                _ => serde_json::json!(format!("会话-{}", next_u64(seed) % 32)),
+            }
+        }
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+
+        // Explicit regression for Counterexample #2: case-differing UUIDs map
+        // to the same canonical SessionId and must NOT be classified as subagent.
+        let canonical = "11111111-2222-3333-4444-5555555555ab";
+        assert!(!antigravity_is_subagent(&serde_json::json!({
+            "conversationId": canonical,
+            "rootConversationId": canonical.to_ascii_uppercase(),
+        })));
+        assert!(!antigravity_is_subagent(&serde_json::json!({
+            "conversationId": format!("  {canonical} "),
+            "rootConversationId": format!("\t{}\n", canonical.to_ascii_uppercase()),
+        })));
+
+        // 512 seeded property trials covering canonical equivalence, reflexivity,
+        // symmetry, and missing/blank/non-string fail-safe invariants.
+        for case in 0..512u64 {
+            let cid = gen_id_val(&mut seed);
+            let root = if case % 4 == 0 {
+                // Force canonical-equivalent case/whitespace variant of cid.
+                match cid.as_str() {
+                    Some(s) if uuid::Uuid::parse_str(s.trim()).is_ok() => {
+                        serde_json::json!(format!(" {} ", s.trim().to_ascii_uppercase()))
+                    }
+                    Some(s) => serde_json::json!(format!("  {}  ", s.trim())),
+                    None => cid.clone(),
+                }
+            } else {
+                gen_id_val(&mut seed)
+            };
+            let raw = serde_json::json!({
+                "conversationId": cid,
+                "rootConversationId": root,
+            });
+            let swapped = serde_json::json!({
+                "conversationId": raw["rootConversationId"],
+                "rootConversationId": raw["conversationId"],
+            });
+
+            let expected = match (
+                raw["conversationId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                raw["rootConversationId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) {
+                (Some(c), Some(r)) => SessionId::from_native(c) != SessionId::from_native(r),
+                _ => false,
+            };
+
+            assert_eq!(
+                antigravity_is_subagent(&raw),
+                expected,
+                "case {case} failed for {raw}"
+            );
+            assert_eq!(
+                antigravity_is_subagent(&swapped),
+                expected,
+                "symmetry violated on case {case} for {raw}"
             );
         }
     }
