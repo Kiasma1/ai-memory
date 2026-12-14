@@ -10592,8 +10592,9 @@ impl ReaderPool {
         cwd_filter: Option<String>,
         owner_filter: OwnerFilter,
     ) -> StoreResult<Option<Handoff>> {
-        self.open_handoff_for(workspace_id, project_id, cwd_filter, owner_filter, None)
+        self.open_handoff_candidates(workspace_id, project_id, cwd_filter, owner_filter, None)
             .await
+            .map(|(_, latest)| latest)
     }
 
     /// [`Self::latest_open_handoff`] for automatic delivery to a starting
@@ -10618,7 +10619,37 @@ impl ReaderPool {
         owner_filter: OwnerFilter,
         busy_since: Timestamp,
     ) -> StoreResult<Option<Handoff>> {
-        self.open_handoff_for(
+        self.startup_handoff_candidates(
+            workspace_id,
+            project_id,
+            cwd_filter,
+            owner_filter,
+            busy_since,
+        )
+        .await
+        .map(|(deliverable, _)| deliverable)
+    }
+
+    /// Single-pass startup lookup returning `(deliverable, latest_open)`:
+    ///
+    /// - `deliverable` matches [`Self::startup_handoff`] (excluding automatic
+    ///   batons whose still-open source session captured work after
+    ///   `busy_since`);
+    /// - `latest_open` matches [`Self::latest_open_handoff`] (ignoring
+    ///   `busy_since`), letting `GET /handoff` surface a non-consuming notice
+    ///   for a held-back live checkpoint without running a second SQLite scan.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn startup_handoff_candidates(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        cwd_filter: Option<String>,
+        owner_filter: OwnerFilter,
+        busy_since: Timestamp,
+    ) -> StoreResult<(Option<Handoff>, Option<Handoff>)> {
+        self.open_handoff_candidates(
             workspace_id,
             project_id,
             cwd_filter,
@@ -10628,37 +10659,37 @@ impl ReaderPool {
         .await
     }
 
-    async fn open_handoff_for(
+    async fn open_handoff_candidates(
         &self,
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         cwd_filter: Option<String>,
         owner_filter: OwnerFilter,
         busy_since: Option<i64>,
-    ) -> StoreResult<Option<Handoff>> {
+    ) -> StoreResult<(Option<Handoff>, Option<Handoff>)> {
         self.with_conn(move |conn| {
             // Ownership belongs in the query, not just in
             // `is_handoff_candidate`: prompt-derived fields from another
             // operator must never be loaded or deserialized for this caller.
             let (owner_clause, owner_param) = handoff_owner_sql(&owner_filter, 3);
             let busy_index = if owner_param.is_some() { 4 } else { 3 };
-            let busy_clause = if busy_since.is_some() {
+            let busy_expr = if busy_since.is_some() {
                 format!(
-                    " AND (manual = 1 OR NOT EXISTS (SELECT 1 FROM sessions s \
+                    "(manual = 0 AND EXISTS (SELECT 1 FROM sessions s \
                          WHERE s.id = handoffs.from_session_id AND s.ended_at IS NULL \
                            AND EXISTS (SELECT 1 FROM observations o \
                                        WHERE o.session_id = s.id AND o.created_at > ?{busy_index})))"
                 )
             } else {
-                String::new()
+                "0".to_owned()
             };
             let sql = format!(
                 "SELECT id, workspace_id, project_id, from_session_id, from_agent, to_agent, \
                         cwd, summary, open_questions, next_steps, files_touched, state, \
                         created_at, accepted_by, accepted_at, accepted_by_session, \
-                        owner_user, accepted_by_user, manual \
+                        owner_user, accepted_by_user, manual, {busy_expr} AS source_busy \
                  FROM handoffs \
-                 WHERE workspace_id = ?1 AND project_id = ?2 AND state = 'open'{owner_clause}{busy_clause} \
+                 WHERE workspace_id = ?1 AND project_id = ?2 AND state = 'open'{owner_clause} \
                  ORDER BY created_at DESC"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -10670,19 +10701,42 @@ impl ReaderPool {
             if let Some(since) = busy_since.as_ref() {
                 binds.push(since);
             }
-            let rows = stmt.query_map(binds.as_slice(), row_to_handoff)?;
-            let mut selected: Option<Handoff> = None;
+            let rows = stmt.query_map(binds.as_slice(), |row| {
+                let handoff = row_to_handoff(row)?;
+                let source_busy: bool = row.get(19)?;
+                Ok((handoff, source_busy))
+            })?;
+            let mut deliverable: Option<Handoff> = None;
+            let mut latest_any: Option<Handoff> = None;
             for r in rows {
-                let handoff = r??;
-                if is_handoff_candidate(&handoff, cwd_filter.as_deref(), &owner_filter)
-                    && selected
+                let (handoff, source_busy) = r?;
+                let handoff = handoff?;
+                if !is_handoff_candidate(&handoff, cwd_filter.as_deref(), &owner_filter) {
+                    continue;
+                }
+                let better_any = latest_any
+                    .as_ref()
+                    .is_none_or(|current| prefer_handoff(&handoff, current).is_gt());
+                if busy_since.is_none() {
+                    if better_any {
+                        latest_any = Some(handoff);
+                    }
+                    continue;
+                }
+                if !source_busy
+                    && deliverable
                         .as_ref()
                         .is_none_or(|current| prefer_handoff(&handoff, current).is_gt())
                 {
-                    selected = Some(handoff);
+                    if better_any {
+                        latest_any = Some(handoff.clone());
+                    }
+                    deliverable = Some(handoff);
+                } else if better_any {
+                    latest_any = Some(handoff);
                 }
             }
-            Ok(selected)
+            Ok((deliverable, latest_any))
         })
         .await
     }
@@ -20569,5 +20623,215 @@ mod tests {
             !by_path.contains_key("concepts/no-evidence.md"),
             "a page with no session evidence must be absent, not defaulted"
         );
+    }
+
+    #[tokio::test]
+    async fn prop_startup_handoff_candidates_matches_reference_spec() {
+        let mut seed: u64 = 0xA076_1D64_78BD_642F;
+        let mut next_u64 = || {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store.writer.get_or_create_workspace("prop-ws").await.unwrap();
+        let cwds = [None, Some("/repo"), Some("/repo/sub"), Some("/repo/sub/deep"), Some("/other")];
+        let owners = [None, Some("user:alice"), Some("user:bob")];
+        let base_us: i64 = 1_760_000_000_000_000;
+        let busy_since_us: i64 = base_us + 500_000_000;
+        let busy_since = jiff::Timestamp::from_microsecond(busy_since_us).unwrap();
+
+        for world in 0..32u64 {
+            let proj = store
+                .writer
+                .get_or_create_project(ws, format!("prop-proj-{world}"), None)
+                .await
+                .unwrap();
+
+            // Create 4 sessions with varied open/ended state and observation timestamps.
+            let mut sessions = Vec::new();
+            for s in 0..4usize {
+                let sid = SessionId::new();
+                let is_open = (next_u64() % 2) == 0;
+                let obs_us = match next_u64() % 3 {
+                    0 => busy_since_us - 10_000_000, // quiet (< busy_since)
+                    1 => busy_since_us,              // boundary (== busy_since, NOT busy)
+                    _ => busy_since_us + 10_000_000, // busy (> busy_since)
+                };
+                store
+                    .writer
+                    .begin_session(NewSession {
+                        occurred_at: None,
+                        id: sid,
+                        workspace_id: ws,
+                        project_id: proj,
+                        agent_kind: AgentKind::AntigravityCli,
+                        cwd: cwds[(next_u64() as usize) % cwds.len()].map(Into::into),
+                        actor_user: None,
+                        origin: None,
+                    })
+                    .await
+                    .unwrap();
+                store
+                    .writer
+                    .insert_observation(ai_memory_core::Sanitized::new(
+                        ai_memory_core::NewObservation {
+                            occurred_at: Some(obs_us),
+                            session_id: sid,
+                            workspace_id: ws,
+                            project_id: proj,
+                            kind: ai_memory_core::ObservationKind::UserPrompt,
+                            extension: None,
+                            source_event: None,
+                            title: format!("obs-{s}"),
+                            body: "work".into(),
+                            importance: 5,
+                            file_path: None,
+                            trust_class: None,
+                        },
+                        &ai_memory_core::Sanitizer::builtin(),
+                    ))
+                    .await
+                    .unwrap();
+                if !is_open {
+                    store.writer.end_session(sid, None).await.unwrap();
+                }
+                sessions.push((sid, is_open && obs_us > busy_since_us));
+            }
+
+            // Insert 6 open handoffs with deliberate microsecond collisions,
+            // mixed manual/auto flags, hierarchical cwds, and multi-owner buckets.
+            let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+            let mut busy_by_id = std::collections::HashMap::new();
+            for h in 0..6usize {
+                let manual = (next_u64() % 4) == 0;
+                let (from_sid, sid_busy) = if manual && (next_u64() % 2 == 0) {
+                    (None, false)
+                } else {
+                    let (sid, busy) = sessions[(next_u64() as usize) % sessions.len()];
+                    (Some(sid), busy)
+                };
+                let cwd = cwds[(next_u64() as usize) % cwds.len()].map(std::path::PathBuf::from);
+                let owner = owners[(next_u64() as usize) % owners.len()].map(str::to_owned);
+                // Only 3 timestamp buckets so timestamp ties occur constantly.
+                let created_us = base_us + ((next_u64() % 3) as i64) * 1_000_000;
+                let hid = store
+                    .writer
+                    .insert_handoff(NewHandoff {
+                        workspace_id: ws,
+                        project_id: proj,
+                        from_session_id: from_sid,
+                        from_agent: AgentKind::AntigravityCli,
+                        to_agent: None,
+                        cwd,
+                        summary: format!("world-{world}-h-{h}"),
+                        open_questions: vec![],
+                        next_steps: vec![],
+                        files_touched: vec![],
+                        owner_user: owner,
+                    })
+                    .await
+                    .unwrap();
+                conn.execute(
+                    "UPDATE handoffs SET created_at = ?1, manual = ?2 WHERE id = ?3",
+                    rusqlite::params![created_us, i64::from(manual), hid.as_bytes()],
+                )
+                .unwrap();
+                busy_by_id.insert(hid, !manual && sid_busy);
+            }
+            drop(conn);
+
+            let query_cwds = [None, Some("/repo/sub/deep".to_owned()), Some("/other".to_owned())];
+            let query_owners = [
+                OwnerFilter::Unattributed,
+                OwnerFilter::User("user:alice".into()),
+                OwnerFilter::User("user:bob".into()),
+                OwnerFilter::Any,
+            ];
+
+            for q_cwd in &query_cwds {
+                for q_owner in &query_owners {
+                    let (deliv, latest) = store
+                        .reader
+                        .startup_handoff_candidates(
+                            ws,
+                            proj,
+                            q_cwd.clone(),
+                            q_owner.clone(),
+                            busy_since,
+                        )
+                        .await
+                        .unwrap();
+                    let ref_deliv = store
+                        .reader
+                        .startup_handoff(ws, proj, q_cwd.clone(), q_owner.clone(), busy_since)
+                        .await
+                        .unwrap();
+                    let ref_latest = store
+                        .reader
+                        .latest_open_handoff(ws, proj, q_cwd.clone(), q_owner.clone())
+                        .await
+                        .unwrap();
+
+                    // Invariant 1: single-pass matches both reference queries.
+                    assert_eq!(
+                        deliv.as_ref().map(|h| h.scope.id),
+                        ref_deliv.as_ref().map(|h| h.scope.id),
+                        "world {world} cwd={q_cwd:?} owner={q_owner:?}"
+                    );
+                    assert_eq!(
+                        latest.as_ref().map(|h| h.scope.id),
+                        ref_latest.as_ref().map(|h| h.scope.id),
+                        "world {world} cwd={q_cwd:?} owner={q_owner:?}"
+                    );
+
+                    // Invariant 2: latest_open dominates deliverable under prefer_handoff.
+                    if let (Some(d), Some(l)) = (&deliv, &latest) {
+                        assert_ne!(
+                            super::prefer_handoff(l, d),
+                            std::cmp::Ordering::Less,
+                            "world {world}: latest_open must >=_prefer deliverable"
+                        );
+                    }
+                    // Invariant 3: a manual latest_open is never held back.
+                    if let Some(l) = &latest
+                        && l.origin.is_manual()
+                    {
+                        assert_eq!(
+                            deliv.as_ref().map(|d| d.scope.id),
+                            Some(l.scope.id),
+                            "world {world}: manual latest_open must equal deliverable"
+                        );
+                    }
+                    // Invariant 4: deliverable auto handoff is never busy.
+                    if let Some(d) = &deliv {
+                        assert!(
+                            !busy_by_id[&d.scope.id],
+                            "world {world}: deliverable handoff must not be busy"
+                        );
+                    }
+                    // Invariant 5: multi-tenant owner isolation.
+                    for chosen in [deliv.as_ref(), latest.as_ref()].into_iter().flatten() {
+                        match q_owner {
+                            OwnerFilter::Unattributed => assert!(
+                                chosen.origin.owner_user.is_none(),
+                                "world {world}: unattributed caller saw owned row"
+                            ),
+                            OwnerFilter::User(u) => assert!(
+                                chosen.origin.owner_user.is_none()
+                                    || chosen.origin.owner_user.as_deref() == Some(u.as_str()),
+                                "world {world}: user {u} saw another owner's row: {:?}",
+                                chosen.origin.owner_user
+                            ),
+                            OwnerFilter::Any => {}
+                        }
+                    }
+                }
+            }
+        }
     }
 }
