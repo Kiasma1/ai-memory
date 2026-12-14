@@ -4,10 +4,8 @@ use crate::markdown::HeadingSlugger;
 use ai_memory_core::i18n::Language;
 use serde::Serialize;
 
-/// Directory holding the Brazilian Portuguese translations of the guides in `docs/`.
-const PT_BR_DIR: &str = "docs/pt-BR/";
-/// Directory holding the Simplified Chinese translations of the guides in `docs/`.
-const ZH_CN_DIR: &str = "docs/zh-CN/";
+/// Translation subdirectories under `docs/`.
+const TRANSLATION_DIRS: &[&str] = &["pt-BR", "zh-CN"];
 
 #[derive(Clone, Copy, Serialize)]
 pub(crate) struct Document {
@@ -494,14 +492,15 @@ pub(crate) fn link_from(source: &str, current_href: &str, target: &str) -> Strin
         }
     }
     let mut normalized = parts.join("/");
-    if normalized.starts_with(PT_BR_DIR) || normalized.starts_with(ZH_CN_DIR) {
+    if matches!(parts.as_slice(), ["docs", dir, ..] if TRANSLATION_DIRS.contains(dir)) {
         if let Some(known) = DOCUMENTS.iter().find(|d| {
             d.source_pt_br == Some(normalized.as_str())
                 || d.source_zh_cn == Some(normalized.as_str())
         }) {
             return format!("docs/{}{suffix}", known.id);
         }
-        // No translation: fall back to the English file next to the translations.
+        // No translation (or a directory link to the translation folder itself):
+        // fall back to the English file/directory next to the translations.
         parts.remove(1);
         normalized = parts.join("/");
     }
@@ -631,6 +630,211 @@ mod tests {
             );
             // Escaping out of the repository is still refused.
             assert_eq!(link_from(from, "docs/usage", "../../../x.md"), "#", "{from}");
+        }
+    }
+
+    #[test]
+    fn prop_link_from_never_escapes_or_leaks_locale_dir() {
+        fn next_u64(seed: &mut u64) -> u64 {
+            *seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        let mut seed: u64 = 0xBB67_AE85_84CA_A73B;
+
+        // Explicit regression for Counterexample #3: directory links inside a
+        // translation folder must fall back to `docs`, never `docs/zh-CN` or `docs/pt-BR`.
+        for from in ["docs/pt-BR/usage.md", "docs/zh-CN/usage.md"] {
+            assert_eq!(
+                link_from(from, "docs/usage", "./"),
+                "https://github.com/akitaonrails/ai-memory/tree/main/docs",
+                "{from}"
+            );
+            assert_eq!(
+                link_from(from, "docs/usage", "."),
+                "https://github.com/akitaonrails/ai-memory/blob/main/docs",
+                "{from}"
+            );
+            assert_eq!(
+                link_from(from, "docs/usage", "../zh-CN"),
+                "https://github.com/akitaonrails/ai-memory/blob/main/docs",
+                "{from}"
+            );
+            assert_eq!(
+                link_from(from, "docs/usage", "../pt-BR/"),
+                "https://github.com/akitaonrails/ai-memory/tree/main/docs",
+                "{from}"
+            );
+        }
+
+        let segments = [
+            "",
+            ".",
+            "..",
+            "features.md",
+            "usage.md",
+            "install.md",
+            "macos.md",
+            "SECURITY.md",
+            "companions",
+            "README.md",
+        ];
+        let suffixes = ["", "#section", "#锚点-1", "?tab=readme"];
+        for case in 0..500u64 {
+            let from = if case % 2 == 0 {
+                "docs/zh-CN/usage.md"
+            } else {
+                "docs/pt-BR/usage.md"
+            };
+            let len = (next_u64(&mut seed) % 6) + 1;
+            let mut path_parts = Vec::with_capacity(len as usize);
+            for _ in 0..len {
+                path_parts.push(segments[(next_u64(&mut seed) as usize) % segments.len()]);
+            }
+            let trailing_slash = if next_u64(&mut seed) % 3 == 0 { "/" } else { "" };
+            let suffix = suffixes[(next_u64(&mut seed) as usize) % suffixes.len()];
+            let raw_path = path_parts.join("/");
+            let rel_path = raw_path.trim_start_matches('/');
+            if rel_path.is_empty() && trailing_slash.is_empty() {
+                continue;
+            }
+            let target = format!("{rel_path}{trailing_slash}{suffix}");
+            if target.starts_with('/') {
+                continue;
+            }
+            let resolved = link_from(from, "docs/usage", &target);
+
+            assert!(
+                !resolved.contains("/../") && !resolved.starts_with(".."),
+                "case {case}: unresolved dot-dot in {resolved} (from target {target:?})"
+            );
+            if resolved.starts_with("https://github.com/") {
+                assert!(
+                    !resolved.contains("/docs/zh-CN") && !resolved.contains("/docs/pt-BR"),
+                    "case {case}: leaked locale directory in GitHub fallback {resolved} (target {target:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prop_rendered_html_heading_ids_match_localize_guide_for_all_translations() {
+        use std::collections::{HashMap, HashSet};
+
+        // 1. Verify 1:1 exact parity between `documentation::heading_ids` and the
+        //    actual `markdown::render_reference_document` HTML outline for every
+        //    document (English, pt-BR, zh-CN), and that `localize_guide` always
+        //    lands on a real rendered HTML heading id.
+        let mut rendered_ids_by_doc_zh: HashMap<&str, HashSet<String>> = HashMap::new();
+        for doc in DOCUMENTS {
+            let en_rendered = crate::markdown::render_reference_document(doc.body, |url| {
+                link_from(doc.source, &format!("docs/{}", doc.id), url)
+            });
+            let en_outline_ids: Vec<String> =
+                en_rendered.outline.iter().map(|e| e.id.clone()).collect();
+            assert_eq!(
+                heading_ids(doc.body),
+                en_outline_ids,
+                "{} (en): heading_ids() must match rendered markdown outline",
+                doc.id
+            );
+
+            for (lang, source_opt, body_opt) in [
+                (Language::PortugueseBrazil, doc.source_pt_br, doc.body_pt_br),
+                (Language::ChineseSimplified, doc.source_zh_cn, doc.body_zh_cn),
+            ] {
+                let (Some(source), Some(body)) = (source_opt, body_opt) else {
+                    if lang == Language::ChineseSimplified {
+                        rendered_ids_by_doc_zh
+                            .insert(doc.id, en_outline_ids.iter().cloned().collect());
+                    }
+                    continue;
+                };
+                let rendered = crate::markdown::render_reference_document(body, |url| {
+                    link_from(source, &format!("docs/{}", doc.id), url)
+                });
+                let outline_ids: Vec<String> =
+                    rendered.outline.iter().map(|e| e.id.clone()).collect();
+                assert_eq!(
+                    heading_ids(body),
+                    outline_ids,
+                    "{} ({lang:?}): heading_ids() must match rendered markdown outline",
+                    doc.id
+                );
+                let id_set: HashSet<String> = outline_ids.iter().cloned().collect();
+                for en_id in &en_outline_ids {
+                    let mapped = localize_guide(&format!("{}#{en_id}", doc.id), lang);
+                    let (_, frag) = mapped
+                        .split_once('#')
+                        .expect("localize_guide preserves fragment");
+                    assert!(
+                        id_set.contains(frag),
+                        "{} ({lang:?}): localize_guide({en_id}) -> {mapped} not in rendered HTML outline",
+                        doc.id
+                    );
+                    assert!(
+                        rendered.html.contains(&format!(r#"id="{frag}""#)),
+                        "{} ({lang:?}): rendered HTML missing id=\"{frag}\"",
+                        doc.id
+                    );
+                }
+                if lang == Language::ChineseSimplified {
+                    rendered_ids_by_doc_zh.insert(doc.id, id_set);
+                }
+            }
+        }
+
+        // 2. Verify every rendered internal `href="docs/<id>#<frag>"` link across
+        //    all zh-CN guides lands on an existing heading id of the target guide
+        //    (percent-decoding non-ASCII UTF-8 fragments just as browsers do).
+        fn percent_decode(input: &str) -> String {
+            let bytes = input.as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%'
+                    && i + 2 < bytes.len()
+                    && let (Some(hi), Some(lo)) = (
+                        (bytes[i + 1] as char).to_digit(16),
+                        (bytes[i + 2] as char).to_digit(16),
+                    )
+                {
+                    out.push(((hi << 4) | lo) as u8);
+                    i += 3;
+                    continue;
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            String::from_utf8(out).expect("valid UTF-8 fragment")
+        }
+        for doc in DOCUMENTS {
+            let (Some(source), Some(body)) = (doc.source_zh_cn, doc.body_zh_cn) else {
+                continue;
+            };
+            let current_href = format!("docs/{}", doc.id);
+            let rendered = crate::markdown::render_reference_document(body, |url| {
+                link_from(source, &current_href, url)
+            });
+            let mut rest = rendered.html.as_str();
+            while let Some(pos) = rest.find(r#"href="docs/"#) {
+                let after = &rest[pos + r#"href="docs/"#.len()..];
+                let end = after.find('"').unwrap();
+                let href = &after[..end];
+                rest = &after[end..];
+                if let Some((target_id, frag)) = href.split_once('#')
+                    && let Some(valid_ids) = rendered_ids_by_doc_zh.get(target_id)
+                {
+                    let decoded = percent_decode(frag);
+                    assert!(
+                        valid_ids.contains(&decoded),
+                        "{} (zh-CN): broken rendered internal anchor href=\"docs/{href}\" (decoded #{decoded})",
+                        doc.id
+                    );
+                }
+            }
         }
     }
 }
