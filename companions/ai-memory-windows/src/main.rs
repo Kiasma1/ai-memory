@@ -96,7 +96,6 @@ struct AppContext {
     backup_running: Arc<AtomicBool>,
     taskbar_created_msg: u32,
     opening_in_progress: bool,
-    pending_notice: Option<BalloonNotice>,
 }
 
 thread_local! {
@@ -113,6 +112,7 @@ fn main() {
     }
 
     let mode = parse_cli_flags(std::env::args());
+    install_panic_logger();
     if mode == LaunchMode::SelfTest {
         run_self_test();
         return;
@@ -133,6 +133,21 @@ fn main() {
         CoUninitialize();
         let _ = CloseHandle(mutex_handle);
     }
+}
+
+fn install_panic_logger() {
+    let log_dir = AppPaths::resolve().log_dir;
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = std::fs::create_dir_all(&log_dir);
+        let path = log_dir.join("windows-desktop.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = std::io::Write::write_fmt(&mut file, format_args!("PANIC: {info}\r\n"));
+        }
+    }));
 }
 
 fn run_self_test() {
@@ -293,7 +308,6 @@ fn run_gui(mode: LaunchMode) {
             backup_running: backup_running.clone(),
             taskbar_created_msg,
             opening_in_progress: false,
-            pending_notice: None,
         });
     });
 
@@ -401,42 +415,56 @@ fn post_status_update(host_hwnd_raw: isize, healthy: bool, draining: bool, pendi
 }
 
 fn request_open_main_window() {
-    let launch_task = APP.with(|cell| {
+    enum OpenAction {
+        ShowNow(HWND, WebViewHost),
+        WaitServer(isize, Box<AppPaths>),
+        None,
+    }
+    let action = APP.with(|cell| {
         let mut guard = cell.borrow_mut();
-        let ctx = guard.as_mut()?;
+        let Some(ctx) = guard.as_mut() else {
+            return OpenAction::None;
+        };
         if ctx.status.healthy {
-            show_main_window_now(ctx);
-            return None;
+            return OpenAction::ShowNow(ctx.main_hwnd, ctx.webview.clone());
         }
         if ctx.opening_in_progress {
-            return None;
+            return OpenAction::None;
         }
         ctx.opening_in_progress = true;
-        Some((ctx.host_hwnd.0 as isize, ctx.paths.clone()))
+        OpenAction::WaitServer(ctx.host_hwnd.0 as isize, Box::new(ctx.paths.clone()))
     });
 
-    if let Some((host_raw, paths)) = launch_task {
-        std::thread::spawn(move || {
-            let ready = ensure_service_ready(&paths, Duration::from_secs(8));
-            unsafe {
-                let _ = PostMessageW(
-                    Some(HWND(host_raw as *mut _)),
-                    WM_APP_OPEN_READY,
-                    WPARAM(usize::from(ready)),
-                    LPARAM(0),
-                );
-            }
-        });
+    match action {
+        OpenAction::ShowNow(main_hwnd, webview) => {
+            show_main_window_now(main_hwnd, &webview);
+        }
+        OpenAction::WaitServer(host_raw, paths) => {
+            std::thread::spawn(move || {
+                let ready = ensure_service_ready(&paths, Duration::from_secs(8));
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(host_raw as *mut _)),
+                        WM_APP_OPEN_READY,
+                        WPARAM(usize::from(ready)),
+                        LPARAM(0),
+                    );
+                }
+            });
+        }
+        OpenAction::None => {}
     }
 }
 
-fn show_main_window_now(ctx: &AppContext) {
+/// Must NEVER be called while `APP` is borrowed: `ShowWindow` synchronously dispatches
+/// `WM_SIZE` / `WM_ACTIVATE` into `main_wnd_proc` on the same thread.
+fn show_main_window_now(main_hwnd: HWND, webview: &WebViewHost) {
     unsafe {
-        let _ = ShowWindow(ctx.main_hwnd, SW_SHOW);
-        let _ = ShowWindow(ctx.main_hwnd, SW_RESTORE);
-        let _ = SetForegroundWindow(ctx.main_hwnd);
+        let _ = ShowWindow(main_hwnd, SW_SHOW);
+        let _ = ShowWindow(main_hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(main_hwnd);
     }
-    ctx.webview.open(ctx.main_hwnd);
+    webview.open(main_hwnd);
 }
 
 fn trigger_open_in_browser() {
@@ -525,14 +553,17 @@ fn trigger_service_stop(exit_after: bool) {
     };
     if exit_after {
         shutdown.store(true, Ordering::SeqCst);
-        APP.with(|cell| {
-            if let Some(ctx) = cell.borrow().as_ref() {
-                ctx.webview.close();
-                unsafe {
-                    let _ = ShowWindow(ctx.main_hwnd, SW_HIDE);
-                }
-            }
+        let hide_target = APP.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|ctx| (ctx.main_hwnd, ctx.webview.clone()))
         });
+        if let Some((main_hwnd, webview)) = hide_target {
+            webview.close();
+            unsafe {
+                let _ = ShowWindow(main_hwnd, SW_HIDE);
+            }
+        }
         stop_service(&paths);
         unsafe {
             PostQuitMessage(0);
@@ -747,66 +778,87 @@ unsafe extern "system" fn host_wnd_proc(
             let healthy = (wparam.0 & 1) != 0;
             let draining = (wparam.0 & 2) != 0;
             let pending = lparam.0.max(0) as usize;
-            APP.with(|cell| {
-                if let Some(ctx) = cell.borrow_mut().as_mut() {
-                    ctx.status = LiveStatus {
-                        healthy,
-                        draining,
-                        pending,
-                    };
-                    let icon = ctx.icons.for_dot(tray_dot_for(healthy, draining, pending));
-                    update_tray_icon(ctx.host_hwnd, icon, healthy, draining, pending, None);
-                }
+            let ui = APP.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let ctx = guard.as_mut()?;
+                ctx.status = LiveStatus {
+                    healthy,
+                    draining,
+                    pending,
+                };
+                let icon = ctx.icons.for_dot(tray_dot_for(healthy, draining, pending));
+                Some((ctx.host_hwnd, icon))
             });
+            if let Some((host_hwnd, icon)) = ui {
+                update_tray_icon(host_hwnd, icon, healthy, draining, pending, None);
+            }
             LRESULT(0)
         }
         WM_APP_OPEN_READY => {
             let ready = wparam.0 != 0;
-            APP.with(|cell| {
-                if let Some(ctx) = cell.borrow_mut().as_mut() {
-                    ctx.opening_in_progress = false;
-                    if ready {
-                        ctx.status.healthy = true;
-                        show_main_window_now(ctx);
-                    } else {
-                        let notice = BalloonNotice {
-                            title: "ai-memory 启动超时".into(),
-                            body: format!("未能连上 127.0.0.1:49374，请检查 {}", ctx.paths.log_dir.display()),
-                            is_error: true,
-                        };
-                        let icon = ctx.icons.red;
-                        update_tray_icon(
-                            ctx.host_hwnd,
-                            icon,
-                            false,
-                            false,
-                            ctx.status.pending,
-                            Some(&notice),
-                        );
-                    }
+            enum OpenReadyAction {
+                Show(HWND, WebViewHost),
+                NotifyFail(HWND, HICON, usize, BalloonNotice),
+                None,
+            }
+            let action = APP.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let Some(ctx) = guard.as_mut() else {
+                    return OpenReadyAction::None;
+                };
+                ctx.opening_in_progress = false;
+                if ready {
+                    ctx.status.healthy = true;
+                    OpenReadyAction::Show(ctx.main_hwnd, ctx.webview.clone())
+                } else {
+                    let notice = BalloonNotice {
+                        title: "ai-memory 启动超时".into(),
+                        body: format!(
+                            "未能连上 127.0.0.1:49374，请检查 {}",
+                            ctx.paths.log_dir.display()
+                        ),
+                        is_error: true,
+                    };
+                    OpenReadyAction::NotifyFail(
+                        ctx.host_hwnd,
+                        ctx.icons.red,
+                        ctx.status.pending,
+                        notice,
+                    )
                 }
             });
+            match action {
+                OpenReadyAction::Show(main_hwnd, webview) => {
+                    show_main_window_now(main_hwnd, &webview);
+                }
+                OpenReadyAction::NotifyFail(host_hwnd, icon, pending, notice) => {
+                    update_tray_icon(host_hwnd, icon, false, false, pending, Some(&notice));
+                }
+                OpenReadyAction::None => {}
+            }
             LRESULT(0)
         }
         WM_APP_NOTIFY => {
             let notice = unsafe { Box::from_raw(lparam.0 as *mut BalloonNotice) };
-            APP.with(|cell| {
-                if let Some(ctx) = cell.borrow_mut().as_mut() {
-                    let s = ctx.status;
-                    let icon = ctx
-                        .icons
-                        .for_dot(tray_dot_for(s.healthy, s.draining, s.pending));
-                    update_tray_icon(
-                        ctx.host_hwnd,
-                        icon,
-                        s.healthy,
-                        s.draining,
-                        s.pending,
-                        Some(&notice),
-                    );
-                    ctx.pending_notice = Some(*notice);
-                }
+            let ui = APP.with(|cell| {
+                let guard = cell.borrow();
+                let ctx = guard.as_ref()?;
+                let s = ctx.status;
+                let icon = ctx
+                    .icons
+                    .for_dot(tray_dot_for(s.healthy, s.draining, s.pending));
+                Some((ctx.host_hwnd, icon, s))
             });
+            if let Some((host_hwnd, icon, s)) = ui {
+                update_tray_icon(
+                    host_hwnd,
+                    icon,
+                    s.healthy,
+                    s.draining,
+                    s.pending,
+                    Some(&notice),
+                );
+            }
             LRESULT(0)
         }
         WM_COMMAND => {
@@ -823,40 +875,44 @@ unsafe extern "system" fn host_wnd_proc(
                 }
                 CMD_BACKUP_NOW => trigger_hot_backup(),
                 CMD_OPEN_LOGS => {
-                    APP.with(|cell| {
-                        if let Some(ctx) = cell.borrow().as_ref() {
-                            let _ = std::fs::create_dir_all(&ctx.paths.log_dir);
-                            shell_open(&ctx.paths.log_dir.to_string_lossy());
-                        }
+                    let log_dir = APP.with(|cell| {
+                        cell.borrow().as_ref().map(|ctx| ctx.paths.log_dir.clone())
                     });
+                    if let Some(dir) = log_dir {
+                        let _ = std::fs::create_dir_all(&dir);
+                        shell_open(&dir.to_string_lossy());
+                    }
                 }
                 CMD_RESTART_SERVICE => trigger_service_restart(),
                 CMD_STOP_SERVICE => trigger_service_stop(false),
                 CMD_TOGGLE_AUTOSTART => {
-                    APP.with(|cell| {
-                        if let Some(ctx) = cell.borrow().as_ref() {
-                            let next = !autostart_enabled();
-                            if let Err(err) = set_autostart(next, &ctx.paths.self_exe) {
-                                let notice = BalloonNotice {
-                                    title: "开机自启设置失败".into(),
-                                    body: err,
-                                    is_error: true,
-                                };
-                                let s = ctx.status;
-                                let icon = ctx
-                                    .icons
-                                    .for_dot(tray_dot_for(s.healthy, s.draining, s.pending));
-                                update_tray_icon(
-                                    ctx.host_hwnd,
-                                    icon,
-                                    s.healthy,
-                                    s.draining,
-                                    s.pending,
-                                    Some(&notice),
-                                );
-                            }
-                        }
+                    let info = APP.with(|cell| {
+                        cell.borrow().as_ref().map(|ctx| {
+                            let s = ctx.status;
+                            let icon = ctx
+                                .icons
+                                .for_dot(tray_dot_for(s.healthy, s.draining, s.pending));
+                            (ctx.host_hwnd, icon, s, ctx.paths.self_exe.clone())
+                        })
                     });
+                    if let Some((host_hwnd, icon, s, self_exe)) = info {
+                        let next = !autostart_enabled();
+                        if let Err(err) = set_autostart(next, &self_exe) {
+                            let notice = BalloonNotice {
+                                title: "开机自启设置失败".into(),
+                                body: err,
+                                is_error: true,
+                            };
+                            update_tray_icon(
+                                host_hwnd,
+                                icon,
+                                s.healthy,
+                                s.draining,
+                                s.pending,
+                                Some(&notice),
+                            );
+                        }
+                    }
                 }
                 CMD_EXIT_KEEP_SERVICE => unsafe {
                     PostQuitMessage(0);
@@ -867,21 +923,21 @@ unsafe extern "system" fn host_wnd_proc(
             LRESULT(0)
         }
         _ => {
-            let readded = APP.with(|cell| {
-                if let Some(ctx) = cell.borrow().as_ref()
-                    && ctx.taskbar_created_msg != 0
-                    && msg == ctx.taskbar_created_msg
-                {
+            let readd = APP.with(|cell| {
+                let guard = cell.borrow();
+                let ctx = guard.as_ref()?;
+                if ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg {
                     let s = ctx.status;
                     let icon = ctx
                         .icons
                         .for_dot(tray_dot_for(s.healthy, s.draining, s.pending));
-                    add_tray_icon(ctx.host_hwnd, icon, s.healthy, s.draining, s.pending);
-                    return true;
+                    Some((ctx.host_hwnd, icon, s))
+                } else {
+                    None
                 }
-                false
             });
-            if readded {
+            if let Some((host_hwnd, icon, s)) = readd {
+                add_tray_icon(host_hwnd, icon, s.healthy, s.draining, s.pending);
                 LRESULT(0)
             } else {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -898,46 +954,125 @@ unsafe extern "system" fn main_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_SIZE => {
-            APP.with(|cell| {
-                if let Some(ctx) = cell.borrow().as_ref() {
-                    ctx.webview.resize(hwnd);
-                }
-            });
+            let webview = APP.with(|cell| cell.borrow().as_ref().map(|ctx| ctx.webview.clone()));
+            if let Some(wv) = webview {
+                wv.resize(hwnd);
+            }
             LRESULT(0)
         }
         WM_CLOSE => {
             // Destroy WebView2 completely on close (keeping ~5 MB idle tray footprint)
-            // and hide the window instead of exiting.
-            APP.with(|cell| {
-                if let Some(ctx) = cell.borrow().as_ref() {
-                    ctx.webview.close();
-                }
-            });
+            // and hide the window instead of exiting. Drop APP borrow before Win32/COM calls.
+            let webview = APP.with(|cell| cell.borrow().as_ref().map(|ctx| ctx.webview.clone()));
+            if let Some(wv) = webview {
+                wv.close();
+            }
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
             LRESULT(0)
         }
-        _ => {
-            let readded = APP.with(|cell| {
-                if let Some(ctx) = cell.borrow().as_ref()
-                    && ctx.taskbar_created_msg != 0
-                    && msg == ctx.taskbar_created_msg
-                {
-                    let s = ctx.status;
-                    let icon = ctx
-                        .icons
-                        .for_dot(tray_dot_for(s.healthy, s.draining, s.pending));
-                    add_tray_icon(ctx.host_hwnd, icon, s.healthy, s.draining, s.pending);
-                    return true;
-                }
-                false
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod wnd_reentrancy_tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+    /// Regression test for the Win32 `RefCell` re-entrancy panic:
+    /// `WM_APP_OPEN_READY` calls `ShowWindow(SW_SHOW)` which synchronously dispatches
+    /// `WM_SIZE` into `main_wnd_proc` on the exact same thread. Before dropping the
+    /// `APP` mutable borrow prior to Win32 calls, this panicked with `BorrowError`.
+    #[test]
+    fn show_resize_and_close_never_reenter_refcell_borrow() {
+        let paths = AppPaths::resolve();
+        let icons = StatusIcons::create().expect("create icons");
+        let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        let test_host_cls = w!("AiMemoryTestHostReentrancy");
+        let test_main_cls = w!("AiMemoryTestMainReentrancy");
+
+        unsafe {
+            let _ = RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(host_wnd_proc),
+                hInstance: hinstance.into(),
+                lpszClassName: test_host_cls,
+                ..Default::default()
             });
-            if readded {
-                LRESULT(0)
-            } else {
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-            }
+            let _ = RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(main_wnd_proc),
+                hInstance: hinstance.into(),
+                lpszClassName: test_main_cls,
+                ..Default::default()
+            });
+            let host_hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                test_host_cls,
+                w!("test host"),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(hinstance.into()),
+                None,
+            )
+            .expect("host window");
+            let main_hwnd = CreateWindowExW(
+                Default::default(),
+                test_main_cls,
+                w!("test main"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                400,
+                300,
+                None,
+                None,
+                Some(hinstance.into()),
+                None,
+            )
+            .expect("main window");
+
+            APP.with(|cell| {
+                *cell.borrow_mut() = Some(AppContext {
+                    paths: paths.clone(),
+                    host_hwnd,
+                    main_hwnd,
+                    icons,
+                    webview: WebViewHost::new(paths.webview_dir.clone(), paths.token_file.clone()),
+                    status: LiveStatus {
+                        healthy: true,
+                        draining: false,
+                        pending: 0,
+                    },
+                    shutdown: Arc::new(AtomicBool::new(false)),
+                    manual_drain_req: Arc::new(AtomicBool::new(false)),
+                    backup_running: Arc::new(AtomicBool::new(false)),
+                    taskbar_created_msg: 0,
+                    opening_in_progress: true,
+                });
+            });
+
+            // Simulate both re-entrancy paths:
+            // 1. WM_APP_OPEN_READY -> ShowWindow -> synchronous WM_SIZE -> WM_CLOSE
+            // 2. request_open_main_window (healthy=true) -> ShowWindow -> synchronous WM_SIZE -> WM_CLOSE
+            let _ = SendMessageW(host_hwnd, WM_APP_OPEN_READY, Some(WPARAM(1)), Some(LPARAM(0)));
+            let _ = SendMessageW(main_hwnd, WM_SIZE, Some(WPARAM(0)), Some(LPARAM(0)));
+            let _ = SendMessageW(main_hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0)));
+            request_open_main_window();
+            let _ = SendMessageW(main_hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0)));
+
+            APP.with(|cell| {
+                if let Some(ctx) = cell.borrow_mut().take() {
+                    ctx.webview.close();
+                }
+            });
+            let _ = DestroyWindow(main_hwnd);
+            let _ = DestroyWindow(host_hwnd);
         }
     }
 }

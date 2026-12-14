@@ -24,6 +24,7 @@ use crate::ops::{read_auth_token, shell_open, to_wide};
 /// when the window is closed to tray, so idle memory stays at ~5 MB. A monotonic
 /// `generation` guard prevents an in-flight async creation callback from attaching
 /// after the user has already closed the window.
+#[derive(Clone)]
 pub struct WebViewHost {
     user_data_dir: PathBuf,
     token_file: PathBuf,
