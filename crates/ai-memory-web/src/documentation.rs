@@ -6,6 +6,8 @@ use serde::Serialize;
 
 /// Directory holding the Brazilian Portuguese translations of the guides in `docs/`.
 const PT_BR_DIR: &str = "docs/pt-BR/";
+/// Directory holding the Simplified Chinese translations of the guides in `docs/`.
+const ZH_CN_DIR: &str = "docs/zh-CN/";
 
 #[derive(Clone, Copy, Serialize)]
 pub(crate) struct Document {
@@ -21,6 +23,11 @@ pub(crate) struct Document {
     pub source_pt_br: Option<&'static str>,
     #[serde(skip)]
     pub body_pt_br: Option<&'static str>,
+    /// Repository path of the zh-CN translation, when the guide has one.
+    #[serde(skip)]
+    pub source_zh_cn: Option<&'static str>,
+    #[serde(skip)]
+    pub body_zh_cn: Option<&'static str>,
 }
 
 impl Document {
@@ -28,7 +35,8 @@ impl Document {
     pub fn body_for(&self, language: Language) -> &'static str {
         match language {
             Language::PortugueseBrazil => self.body_pt_br.unwrap_or(self.body),
-            Language::English | Language::ChineseSimplified => self.body,
+            Language::ChineseSimplified => self.body_zh_cn.unwrap_or(self.body),
+            Language::English => self.body,
         }
     }
 
@@ -36,7 +44,8 @@ impl Document {
     pub fn source_for(&self, language: Language) -> &'static str {
         match language {
             Language::PortugueseBrazil => self.source_pt_br.unwrap_or(self.source),
-            Language::English | Language::ChineseSimplified => self.source,
+            Language::ChineseSimplified => self.source_zh_cn.unwrap_or(self.source),
+            Language::English => self.source,
         }
     }
 }
@@ -52,6 +61,8 @@ macro_rules! document {
             body: include_str!(concat!("../../../", $source)),
             source_pt_br: None,
             body_pt_br: None,
+            source_zh_cn: None,
+            body_zh_cn: None,
         }
     };
     ($id:literal, $title:literal, $description:literal, $category:literal, $source:literal, pt $pt:literal) => {
@@ -64,6 +75,22 @@ macro_rules! document {
             body: include_str!(concat!("../../../", $source)),
             source_pt_br: Some($pt),
             body_pt_br: Some(include_str!(concat!("../../../", $pt))),
+            source_zh_cn: None,
+            body_zh_cn: None,
+        }
+    };
+    ($id:literal, $title:literal, $description:literal, $category:literal, $source:literal, pt $pt:literal, zh $zh:literal) => {
+        Document {
+            id: $id,
+            title: $title,
+            description: $description,
+            category: $category,
+            source: $source,
+            body: include_str!(concat!("../../../", $source)),
+            source_pt_br: Some($pt),
+            body_pt_br: Some(include_str!(concat!("../../../", $pt))),
+            source_zh_cn: Some($zh),
+            body_zh_cn: Some(include_str!(concat!("../../../", $zh))),
         }
     };
 }
@@ -75,7 +102,8 @@ pub(crate) const DOCUMENTS: &[Document] = &[
         "What each feature does, prerequisites, how to enable it, and how to verify capture and access.",
         "Start here",
         "docs/features.md",
-        pt "docs/pt-BR/features.md"
+        pt "docs/pt-BR/features.md",
+        zh "docs/zh-CN/features.md"
     ),
     document!(
         "install",
@@ -91,7 +119,8 @@ pub(crate) const DOCUMENTS: &[Document] = &[
         "Recall, handoffs, recovery, live token accounting, agent sessions, and the web inbox.",
         "Start here",
         "docs/usage.md",
-        pt "docs/pt-BR/usage.md"
+        pt "docs/pt-BR/usage.md",
+        zh "docs/zh-CN/usage.md"
     ),
     document!(
         "cookbook",
@@ -99,7 +128,8 @@ pub(crate) const DOCUMENTS: &[Document] = &[
         "Practical recipes for capturing, recalling, importing, and coordinating work.",
         "Start here",
         "docs/cookbook.md",
-        pt "docs/pt-BR/cookbook.md"
+        pt "docs/pt-BR/cookbook.md",
+        zh "docs/zh-CN/cookbook.md"
     ),
     document!(
         "agent-messaging",
@@ -107,7 +137,8 @@ pub(crate) const DOCUMENTS: &[Document] = &[
         "Shared and directed messages, browser sending, recipient identity, and claim-once delivery.",
         "Agent workflows",
         "docs/agent-messaging.md",
-        pt "docs/pt-BR/agent-messaging.md"
+        pt "docs/pt-BR/agent-messaging.md",
+        zh "docs/zh-CN/agent-messaging.md"
     ),
     document!(
         "managed-workstreams",
@@ -415,16 +446,21 @@ pub(crate) fn localize_guide(guide: &str, language: Language) -> String {
     let Some((id, fragment)) = guide.split_once('#') else {
         return guide.into();
     };
-    let Some(doc) = find(id).filter(|_| language == Language::PortugueseBrazil) else {
+    let Some(doc) = find(id) else {
         return guide.into();
     };
-    let Some(translated) = doc.body_pt_br else {
+    let translated = match language {
+        Language::PortugueseBrazil => doc.body_pt_br,
+        Language::ChineseSimplified => doc.body_zh_cn,
+        Language::English => None,
+    };
+    let Some(translated) = translated else {
         return guide.into();
     };
     let english = heading_ids(doc.body);
-    let portuguese = heading_ids(translated);
+    let localized = heading_ids(translated);
     match english.iter().position(|h| h == fragment) {
-        Some(at) if english.len() == portuguese.len() => format!("{id}#{}", portuguese[at]),
+        Some(at) if english.len() == localized.len() => format!("{id}#{}", localized[at]),
         _ => guide.into(),
     }
 }
@@ -458,11 +494,11 @@ pub(crate) fn link_from(source: &str, current_href: &str, target: &str) -> Strin
         }
     }
     let mut normalized = parts.join("/");
-    if normalized.starts_with(PT_BR_DIR) {
-        if let Some(known) = DOCUMENTS
-            .iter()
-            .find(|d| d.source_pt_br == Some(normalized.as_str()))
-        {
+    if normalized.starts_with(PT_BR_DIR) || normalized.starts_with(ZH_CN_DIR) {
+        if let Some(known) = DOCUMENTS.iter().find(|d| {
+            d.source_pt_br == Some(normalized.as_str())
+                || d.source_zh_cn == Some(normalized.as_str())
+        }) {
             return format!("docs/{}{suffix}", known.id);
         }
         // No translation: fall back to the English file next to the translations.
@@ -495,22 +531,24 @@ mod tests {
 
     #[test]
     fn every_translation_keeps_the_heading_structure_of_the_english_guide() {
+        let levels = |body| {
+            headings(body)
+                .into_iter()
+                .map(|(l, _)| l)
+                .collect::<Vec<_>>()
+        };
         for doc in DOCUMENTS {
-            let Some(translated) = doc.body_pt_br else {
-                continue;
-            };
-            let levels = |body| {
-                headings(body)
-                    .into_iter()
-                    .map(|(l, _)| l)
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(
-                levels(doc.body),
-                levels(translated),
-                "{}: anchors are remapped by heading position, so the heading levels must match",
-                doc.id
-            );
+            for (lang, translated) in [("pt-BR", doc.body_pt_br), ("zh-CN", doc.body_zh_cn)] {
+                let Some(translated) = translated else {
+                    continue;
+                };
+                assert_eq!(
+                    levels(doc.body),
+                    levels(translated),
+                    "{} ({lang}): anchors are remapped by heading position, so the heading levels must match",
+                    doc.id
+                );
+            }
         }
     }
 
@@ -527,6 +565,17 @@ mod tests {
                 .contains(&pt["features#".len()..].to_owned()),
             "{pt} must be a heading id of the translated guide"
         );
+        let zh = localize_guide(
+            "features#token-accounting-and-investigation",
+            Language::ChineseSimplified,
+        );
+        assert_ne!(zh, "features#token-accounting-and-investigation");
+        assert!(zh.starts_with("features#"));
+        assert!(
+            heading_ids(find("features").unwrap().body_zh_cn.unwrap())
+                .contains(&zh["features#".len()..].to_owned()),
+            "{zh} must be a heading id of the translated guide"
+        );
         assert_eq!(
             localize_guide(
                 "features#token-accounting-and-investigation",
@@ -537,8 +586,15 @@ mod tests {
         // Unknown guide, unknown fragment and no fragment are passed through untouched.
         for same in ["nope#x", "features#not-a-heading", "features"] {
             assert_eq!(localize_guide(same, Language::PortugueseBrazil), same);
+            assert_eq!(localize_guide(same, Language::ChineseSimplified), same);
         }
         // A guide with no translation keeps its English fragment.
+        for untranslated in ["changelog#unreleased", "install#windows"] {
+            assert_eq!(
+                localize_guide(untranslated, Language::ChineseSimplified),
+                untranslated
+            );
+        }
         assert_eq!(
             localize_guide("changelog#unreleased", Language::PortugueseBrazil),
             "changelog#unreleased"
@@ -547,24 +603,34 @@ mod tests {
 
     #[test]
     fn translated_guides_resolve_siblings_repository_files_and_untranslated_guides() {
-        let from = "docs/pt-BR/usage.md";
-        assert_eq!(
-            link_from(from, "docs/usage", "install.md#x"),
-            "docs/install#x"
-        );
-        assert_eq!(
-            link_from(from, "docs/usage", "../../SECURITY.md"),
-            "https://github.com/akitaonrails/ai-memory/blob/main/SECURITY.md"
-        );
-        assert_eq!(
-            link_from(from, "docs/usage", "macos.md#scenario-d-menu-bar-app"),
-            "https://github.com/akitaonrails/ai-memory/blob/main/docs/macos.md#scenario-d-menu-bar-app"
-        );
-        assert_eq!(
-            link_from(from, "docs/usage", "#section"),
-            "docs/usage#section"
-        );
-        // Escaping out of the repository is still refused.
-        assert_eq!(link_from(from, "docs/usage", "../../../x.md"), "#");
+        for from in ["docs/pt-BR/usage.md", "docs/zh-CN/usage.md"] {
+            assert_eq!(
+                link_from(from, "docs/usage", "features.md"),
+                "docs/features",
+                "{from}"
+            );
+            assert_eq!(
+                link_from(from, "docs/usage", "install.md#x"),
+                "docs/install#x",
+                "{from}"
+            );
+            assert_eq!(
+                link_from(from, "docs/usage", "../../SECURITY.md"),
+                "https://github.com/akitaonrails/ai-memory/blob/main/SECURITY.md",
+                "{from}"
+            );
+            assert_eq!(
+                link_from(from, "docs/usage", "macos.md#scenario-d-menu-bar-app"),
+                "https://github.com/akitaonrails/ai-memory/blob/main/docs/macos.md#scenario-d-menu-bar-app",
+                "{from}"
+            );
+            assert_eq!(
+                link_from(from, "docs/usage", "#section"),
+                "docs/usage#section",
+                "{from}"
+            );
+            // Escaping out of the repository is still refused.
+            assert_eq!(link_from(from, "docs/usage", "../../../x.md"), "#", "{from}");
+        }
     }
 }
