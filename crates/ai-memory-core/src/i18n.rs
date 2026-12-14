@@ -65,17 +65,31 @@ pub enum Language {
     /// Brazilian Portuguese.
     #[serde(rename = "pt-BR", alias = "pt", alias = "pt_BR")]
     PortugueseBrazil,
+    /// Simplified Chinese.
+    #[serde(
+        rename = "zh-CN",
+        alias = "zh",
+        alias = "zh_CN",
+        alias = "zh-Hans",
+        alias = "zh-Hans-CN"
+    )]
+    ChineseSimplified,
 }
 
 impl Language {
     /// All compiled interface languages. Keep router-owned catalogs in sync with this list.
-    pub const ALL: &[Self] = &[Self::English, Self::PortugueseBrazil];
+    pub const ALL: &[Self] = &[
+        Self::English,
+        Self::PortugueseBrazil,
+        Self::ChineseSimplified,
+    ];
 
     /// Canonical HTML/HTTP language tag.
     pub const fn tag(self) -> &'static str {
         match self {
             Self::English => "en",
             Self::PortugueseBrazil => "pt-BR",
+            Self::ChineseSimplified => "zh-CN",
         }
     }
 
@@ -136,7 +150,8 @@ impl FromStr for Language {
         match normalized.as_str() {
             "en" | "en-us" | "en-gb" | "c" | "posix" => Ok(Self::English),
             "pt" | "pt-br" => Ok(Self::PortugueseBrazil),
-            _ => Err("supported languages: en, pt-BR"),
+            "zh" | "zh-cn" | "zh-hans" | "zh-hans-cn" => Ok(Self::ChineseSimplified),
+            _ => Err("supported languages: en, pt-BR, zh-CN"),
         }
     }
 }
@@ -223,7 +238,14 @@ impl Localizer {
             Self {
                 language,
                 bundle: Arc::new(bundle(language)),
-                diagnostics: Arc::new(diagnostic_templates(&english)),
+                // zh-CN localizes the web UI; CLI and diagnostics intentionally
+                // stay English, so matching English diagnostic templates here
+                // would only re-format English text back into English.
+                diagnostics: Arc::new(if language == Language::ChineseSimplified {
+                    Vec::new()
+                } else {
+                    diagnostic_templates(&english)
+                }),
                 fallback: Some(english),
             }
         }
@@ -517,6 +539,9 @@ fn bundle(language: Language) -> FluentBundle<FluentResource> {
         Language::PortugueseBrazil => {
             unic_langid::LanguageIdentifier::from_str("pt-BR").unwrap_or_default()
         }
+        Language::ChineseSimplified => {
+            unic_langid::LanguageIdentifier::from_str("zh-CN").unwrap_or_default()
+        }
     };
     let mut bundle = FluentBundle::new_concurrent(vec![tag]);
     // Paths, flags and identifiers must remain copyable in terminal output.
@@ -613,6 +638,13 @@ fn sources(language: Language) -> [&'static str; 5] {
             include_str!("../locales/pt-BR/cli-help.ftl"),
             include_str!("../locales/pt-BR/diagnostics.ftl"),
         ],
+        Language::ChineseSimplified => [
+            include_str!("../locales/zh-CN/common.ftl"),
+            include_str!("../locales/zh-CN/web.ftl"),
+            include_str!("../locales/en/cli.ftl"),
+            include_str!("../locales/en/cli-help.ftl"),
+            include_str!("../locales/en/diagnostics.ftl"),
+        ],
     }
 }
 
@@ -698,6 +730,9 @@ mod tests {
         for value in ["en", "en_US.UTF-8", "C", "C.UTF-8", "POSIX"] {
             assert_eq!(value.parse(), Ok(Language::English));
         }
+        for value in ["zh", "zh-CN", "zh_CN.UTF-8", "zh-Hans", "zh-Hans-CN", "ZH-cn"] {
+            assert_eq!(value.parse(), Ok(Language::ChineseSimplified));
+        }
         assert!("fr".parse::<Language>().is_err());
     }
 
@@ -713,6 +748,8 @@ mod tests {
             ("pt-BR;q=NaN", Language::English),
             ("pt-BR;q=2", Language::English),
             ("pt-BR;q=oops", Language::English),
+            ("zh-CN,zh;q=0.9,en;q=0.8", Language::ChineseSimplified),
+            ("en;q=0.5,zh-Hans;q=0.9", Language::ChineseSimplified),
             ("", Language::English),
         ] {
             assert_eq!(Language::negotiate(header), expected, "{header}");
@@ -902,6 +939,108 @@ mod coverage_tests {
             "crates/ai-memory-web/templates",
         ] {
             scan(&root.join(path), &pattern, &en.bundle);
+        }
+    }
+
+    #[test]
+    fn prop_language_negotiate_and_zh_cn_diagnostic_invariants() {
+        fn next_u64(seed: &mut u64) -> u64 {
+            *seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        let mut seed: u64 = 0x6A09_E667_F3BC_C908;
+
+        // Round-trip invariant for every supported Language tag.
+        for &lang in Language::ALL {
+            assert_eq!(lang.tag().parse::<Language>().ok(), Some(lang));
+        }
+
+        let tokens = [
+            "en",
+            "en-US",
+            "pt-BR",
+            "zh",
+            "zh-CN",
+            "zh-Hans",
+            "zh-Hans-CN",
+            "zh-TW",
+            "fr-FR",
+            "*",
+            "",
+            ";q=0.9",
+            ";q=NaN",
+            ";q=-1",
+            ";q=9.99",
+            ";q=0",
+            ";;;",
+            "中文",
+        ];
+
+        // 500 seeded random Accept-Language headers: never panic, and any
+        // highest-weight zh-CN/zh-Hans tag negotiates to ChineseSimplified.
+        for case in 0..500u64 {
+            let count = (next_u64(&mut seed) % 12) + 1;
+            let mut parts = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let tok = tokens[(next_u64(&mut seed) as usize) % tokens.len()];
+                let q = match next_u64(&mut seed) % 5 {
+                    0 => String::new(),
+                    1 => ";q=0.5".into(),
+                    2 => ";q=0.0".into(),
+                    3 => ";q=invalid".into(),
+                    _ => format!(";q=0.{}", (next_u64(&mut seed) % 9) + 1),
+                };
+                parts.push(format!("{tok}{q}"));
+            }
+            let header = parts.join(", ");
+            let _ = Language::negotiate(&header);
+
+            // Dominant Simplified Chinese tag must resolve to ChineseSimplified.
+            let zh_tag = ["zh", "zh-CN", "zh-Hans", "zh-Hans-CN"][(case as usize) % 4];
+            let dominated = format!("en-US;q=0.4, pt-BR;q=0.6, {zh_tag};q=0.9, fr;q=0.2");
+            assert_eq!(
+                Language::negotiate(&dominated),
+                Language::ChineseSimplified,
+                "case {case}: {dominated}"
+            );
+        }
+
+        // Overlong adversarial header (>4 KiB DoS bound) must safely default to English.
+        let huge = vec!["en-US;q=0.1, zh-CN;q=0.8"; 300].join(", ");
+        assert_eq!(Language::negotiate(&huge), Language::English);
+
+        // Lossless identity invariant for zh-CN diagnostics (empty template list):
+        // every rendered English diagnostic passes through byte-for-byte unchanged.
+        let zh = Localizer::new(Language::ChineseSimplified);
+        assert!(!zh.errors_js().contains("</script"));
+        assert!(!zh.errors_js().contains("<!--"));
+        let chunks = [
+            "ai-memory hook warning",
+            "could not parse event payload",
+            "permission denied",
+            "OS error 5",
+            "简体中文详情",
+            "",
+            "a: b: c: d: e: f",
+        ];
+        for case in 0..200u64 {
+            let n = (next_u64(&mut seed) % 4) + 1;
+            let mut s = String::new();
+            for i in 0..n {
+                if i > 0 {
+                    s.push_str(": ");
+                }
+                s.push_str(chunks[(next_u64(&mut seed) as usize) % chunks.len()]);
+            }
+            assert_eq!(
+                zh.diagnostic(&s),
+                s,
+                "case {case}: zh-CN diagnostic must be lossless identity"
+            );
+            assert!(!zh.knows_diagnostic(&s));
         }
     }
 }
